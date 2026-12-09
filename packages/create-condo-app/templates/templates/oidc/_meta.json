@@ -1,6 +1,0 @@
-{
-  "extends": "base",
-  "name": "Backend OIDC app",
-  "description": "Extended version of base template with condo auth via OIDC code flow on top",
-  "hidden": true
-}
