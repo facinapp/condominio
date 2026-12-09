@@ -1,0 +1,172 @@
+/**
+ * Criação de reserva de área comum — regra de negócio central.
+ *
+ * Valida: nome, telefone com DDD, bloco, apartamento, área, data e hora.
+ * Resolve o morador pelo telefone (cria quando não existe). Bloqueia
+ * horário duplicado na mesma área. Taxa via Pix quando a área tem taxa
+ * e FACIN_PIX_CHAVE está configurada.
+ */
+import { get, run } from "../db.ts";
+import { digitsOnly, isValidDateBR, isValidTimeBR, isValidPhoneBR, minutesToTime } from "../../shared/format.ts";
+import { nextReservaIdentifier } from "./identifiers.ts";
+import { getSettings, horarioDoDia } from "./settings.ts";
+import { hasConflict } from "./bookings.ts";
+import { buildPixPayload } from "./pix.ts";
+
+export interface CreateReservaInput {
+  tenant: string;
+  nome: string;
+  telefone: string;
+  bloco: string;
+  apartamento: string;
+  areaId: number;
+  data: string;
+  hora: string;
+  observacoes?: string;
+  origem?: string;
+}
+
+export interface CreateReservaResult {
+  ok: boolean;
+  error?: string;
+  reservaId?: number;
+  identifier?: string;
+  moradorId?: number;
+  taxa?: number;
+  taxaStatus?: string;
+  pixPayload?: string;
+}
+
+interface AreaRow {
+  id: number;
+  name: string;
+  taxa: number;
+  duration_min: number;
+  ativo: number;
+}
+
+export function isPastDateTime(dateISO: string, timeHHMM: string, now: Date): boolean {
+  const [y, m, d] = dateISO.split("-").map(Number);
+  const [hh, mm] = timeHHMM.split(":").map(Number);
+  const slot = new Date(y, m - 1, d, hh, mm, 0, 0);
+  return slot.getTime() < now.getTime();
+}
+
+export async function findOrCreateMorador(
+  tenant: string,
+  nome: string,
+  telefone: string,
+  bloco: string,
+  apartamento: string,
+): Promise<number> {
+  const existing = await get<{ id: number }>(
+    "SELECT id FROM moradores WHERE tenant_id = ? AND phone = ?",
+    [tenant, telefone],
+  );
+  if (existing) {
+    await run(
+      "UPDATE moradores SET name = ?, bloco = ?, apartamento = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?",
+      [nome, bloco, apartamento, existing.id, tenant],
+    );
+    return existing.id;
+  }
+  const res = await run(
+    "INSERT INTO moradores (tenant_id, name, bloco, apartamento, phone) VALUES (?, ?, ?, ?, ?)",
+    [tenant, nome, bloco, apartamento, telefone],
+  );
+  return Number(res.lastInsertRowid);
+}
+
+export async function createReserva(
+  input: CreateReservaInput,
+  env: Record<string, unknown>,
+  now: Date = new Date(),
+): Promise<CreateReservaResult> {
+  const tenant = input.tenant;
+  const nome = (input.nome ?? "").trim();
+  const telefone = digitsOnly(input.telefone ?? "");
+  const bloco = (input.bloco ?? "").trim();
+  const apartamento = (input.apartamento ?? "").trim();
+  if (nome.length < 2) return { ok: false, error: "Informe o nome completo." };
+  if (!isValidPhoneBR(telefone)) return { ok: false, error: "Informe o telefone com DDD." };
+  if (!bloco) return { ok: false, error: "Informe o bloco." };
+  if (!apartamento) return { ok: false, error: "Informe o apartamento." };
+  if (!Number.isInteger(input.areaId) || input.areaId <= 0) return { ok: false, error: "Escolha a área comum." };
+  if (!isValidDateBR(input.data)) return { ok: false, error: "Data inválida." };
+  if (!isValidTimeBR(input.hora)) return { ok: false, error: "Hora inválida." };
+  if (isPastDateTime(input.data, input.hora, now)) {
+    return { ok: false, error: "Escolha um horário futuro." };
+  }
+
+  const area = await get<AreaRow>(
+    "SELECT id, name, taxa, duration_min, ativo FROM areas_comuns WHERE id = ? AND tenant_id = ?",
+    [input.areaId, tenant],
+  );
+  if (!area || area.ativo !== 1) return { ok: false, error: "Área comum não encontrada." };
+
+  const settings = await getSettings(tenant);
+  const dia = horarioDoDia(settings, input.data);
+  if (!dia) return { ok: false, error: "A administração não atende neste dia." };
+  if (input.hora < dia.inicio || input.hora >= dia.fim) {
+    return { ok: false, error: "Horário fora do expediente." };
+  }
+  const startMin = Number(input.hora.slice(0, 2)) * 60 + Number(input.hora.slice(3, 5));
+  const endTime = minutesToTime(startMin + area.duration_min);
+  if (endTime > dia.fim) return { ok: false, error: "A reserva termina depois do expediente." };
+
+  const antecedenciaMs = settings.antecedencia_minima_min * 60 * 1000;
+  const [y, m, d] = input.data.split("-").map(Number);
+  const [hh, mm] = input.hora.split(":").map(Number);
+  const slot = new Date(y, m - 1, d, hh, mm, 0, 0);
+  if (slot.getTime() - now.getTime() < antecedenciaMs) {
+    return { ok: false, error: "Antecedência mínima não atendida." };
+  }
+
+  if (await hasConflict(tenant, area.id, input.data, input.hora, endTime)) {
+    return { ok: false, error: "Este horário já está reservado nesta área." };
+  }
+
+  const moradorId = await findOrCreateMorador(tenant, nome, telefone, bloco, apartamento);
+  const identifier = await nextReservaIdentifier();
+  const taxa = area.taxa;
+  let taxaStatus = taxa > 0 ? "pendente" : "isento";
+  let pixPayload = "";
+  let taxaPix = "";
+
+  const chave = typeof env.FACIN_PIX_CHAVE === "string" ? env.FACIN_PIX_CHAVE : "";
+  const pixNome = typeof env.FACIN_PIX_NOME === "string" ? env.FACIN_PIX_NOME : "";
+  const pixCidade = typeof env.FACIN_PIX_CIDADE === "string" ? env.FACIN_PIX_CIDADE : "";
+  if (taxa > 0 && chave && pixNome && pixCidade) {
+    pixPayload = buildPixPayload({
+      chave,
+      nome: pixNome,
+      cidade: pixCidade,
+      valor: taxa,
+      txid: identifier,
+    });
+    taxaPix = pixPayload;
+  } else if (taxa > 0 && !chave) {
+    taxaStatus = "pendente";
+  }
+
+  const res = await run(
+    `INSERT INTO reservas (
+      tenant_id, identifier, morador_id, area_id, scheduled_date, start_time, end_time,
+      status, origem, observacoes, taxa, taxa_status, taxa_pix
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pendente', ?, ?, ?, ?, ?)`,
+    [
+      tenant, identifier, moradorId, area.id, input.data, input.hora, endTime,
+      input.origem ?? "publico", input.observacoes ?? "", taxa, taxaStatus, taxaPix,
+    ],
+  );
+
+  return {
+    ok: true,
+    reservaId: Number(res.lastInsertRowid),
+    identifier,
+    moradorId,
+    taxa,
+    taxaStatus,
+    pixPayload,
+  };
+}
