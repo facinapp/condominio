@@ -1,17 +1,11 @@
 /**
- * Auth do síndico — PIN + Cloudflare Access.
+ * Auth do síndico — conta, PIN e Cloudflare Access.
  *
- * O PIN vive SÓ como hash (sal + SHA-256) na tabela `owner_auth` do D1.
- * O token de sessão é um JWT HMAC assinado com o segredo da mesma linha
- * (ou FACIN_JWT_SECRET, quando configurado). Sem PIN criado, o painel
- * fica em modo piloto ABERTO (sem token). Com PIN criado, as rotas do
- * síndico exigem o token — exceto o login e o setup.
- *
- * O JWT do Access válido vale como login do síndico: quando
- * CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD estão configurados e o header
- * `CF-Access-JWT-Assertion` é válido, `requireOwner` aceita sem PIN.
- * Com CF_ACCESS_AUD="PREENCHER_APOS_ACCESS", o Access conta como não
- * configurado.
+ * O portão do Access protege as páginas do painel. As rotas do síndico
+ * aceitam qualquer credencial válida: JWT do Access ou token da conta/PIN
+ * assinado com o `jwt_secret` da linha `owner_auth` daquele condomínio.
+ * Sem credencial válida a resposta é 401. Não existe modo aberto.
+ * O tenant dentro do token tem de ser o tenant resolvido no pedido.
  */
 import { get, run } from "../db.ts";
 import { signOwnerToken, verifyOwnerToken, hashPin, verifyPin, isValidPin } from "./owner-crypto.ts";
@@ -91,7 +85,8 @@ export async function loginOwnerPin(
   const env = envPin(c);
   if (env) {
     if (pin !== env) return { ok: false, error: "PIN incorreto." };
-    const secret = envSecret(c) ?? `facin:${tenant}:${env}`;
+    const row = await getOwnerAuth(tenant);
+    const secret = row?.jwt_secret || envSecret(c) || `facin:${tenant}:${env}`;
     return { ok: true, token: await signOwnerToken(secret, tenant, 24 * 60 * 60) };
   }
   const row = await getOwnerAuth(tenant);
@@ -99,43 +94,47 @@ export async function loginOwnerPin(
   if (!(await verifyPin(pin, row.pin_hash))) {
     return { ok: false, error: "PIN incorreto." };
   }
-  const secret = envSecret(c) ?? row.jwt_secret;
+  const secret = row.jwt_secret || envSecret(c);
+  if (!secret) return { ok: false, error: "Não foi possível entrar." };
   return { ok: true, token: await signOwnerToken(secret, tenant, 24 * 60 * 60) };
 }
 
-export async function verifyOwner(
-  c: { env?: Record<string, unknown>; req?: { header?: (name: string) => string | undefined } },
-): Promise<OwnerClaims | null> {
-  const tenant = tenantId(c);
-  const access = await verifyAccessRequest(c);
-  if (access) return { tenant, email: access.email, iss: access.iss };
-  const auth = c.req?.header?.("authorization") ?? "";
-  const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  if (!token) {
-    if (accessConfigured(c)) return null;
-    if (await ownerHasPin(c, tenant)) return null;
-    return { tenant };
-  }
+type GuardContext = {
+  env?: Record<string, unknown>;
+  req?: { header?: (name: string) => string | undefined };
+};
+
+/** Token da conta ou do PIN, conferido com o segredo do condomínio resolvido. */
+async function acceptOwnerToken(c: GuardContext, tenant: string): Promise<OwnerClaims | null> {
+  const header = c.req?.header?.("authorization") ?? "";
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  if (!token) return null;
   const row = await getOwnerAuth(tenant);
-  const secret = envSecret(c) ?? row?.jwt_secret ?? null;
-  if (!secret) return null;
-  const valid = await verifyOwnerToken(token, secret, tenant);
-  if (!valid) return null;
-  return { tenant, iss: "pin" };
+  if (row?.jwt_secret && await verifyOwnerToken(token, row.jwt_secret, tenant)) {
+    return { tenant, iss: "owner" };
+  }
+  const env = envSecret(c);
+  if (env && env !== row?.jwt_secret && await verifyOwnerToken(token, env, tenant)) {
+    return { tenant, iss: "pin" };
+  }
+  return null;
 }
 
-export async function requireOwner(
-  c: { env?: Record<string, unknown>; req?: { header?: (name: string) => string | undefined } },
-): Promise<OwnerClaims | null> {
-  return verifyOwner(c);
-}
-
-export async function requireOwnerStrict(
-  c: { env?: Record<string, unknown>; req?: { header?: (name: string) => string | undefined } },
-): Promise<OwnerClaims | null> {
+/**
+ * Credencial válida: JWT do Access ou token do síndico.
+ * Sem uma das duas, null (o chamador responde 401). Nunca autoriza no vazio.
+ */
+export async function requireOwnerStrict(c: GuardContext): Promise<OwnerClaims | null> {
   const tenant = tenantId(c);
   const access = await verifyAccessRequest(c);
   if (access) return { tenant, email: access.email, iss: access.iss };
-  if (accessConfigured(c)) return null;
-  return verifyOwner(c);
+  return acceptOwnerToken(c, tenant);
+}
+
+export async function verifyOwner(c: GuardContext): Promise<OwnerClaims | null> {
+  return requireOwnerStrict(c);
+}
+
+export async function requireOwner(c: GuardContext): Promise<OwnerClaims | null> {
+  return requireOwnerStrict(c);
 }

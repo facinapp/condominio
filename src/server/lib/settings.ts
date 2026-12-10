@@ -83,12 +83,14 @@ export async function getSettings(tenant: string): Promise<Settings> {
     lembrete_janelas: string;
   }>("SELECT nome, whatsapp, endereco, antecedencia_minima_min, intervalo_min, horarios, lembrete_janelas FROM configuracoes WHERE tenant_id = ?", [tenant])
     .catch(() => null);
-  if (!row) return defaultSettings();
+  const nomeCondo = await nomeDoTenant(tenant);
+  if (!row) return { ...defaultSettings(), nome: nomeCondo };
   const parsed = parseHorarios(safeJson(row.horarios));
   const janelas = parseLembreteJanelas(safeJson(row.lembrete_janelas));
   const base = defaultSettings();
+  const nomeSalvo = (row.nome ?? "").trim();
   return {
-    nome: row.nome ?? "",
+    nome: nomeSalvo || nomeCondo,
     whatsapp: row.whatsapp ?? "",
     endereco: row.endereco ?? "",
     antecedencia_minima_min: Number.isFinite(row.antecedencia_minima_min) ? row.antecedencia_minima_min : base.antecedencia_minima_min,
@@ -96,6 +98,14 @@ export async function getSettings(tenant: string): Promise<Settings> {
     horarios: parsed ?? base.horarios,
     lembrete_janelas: janelas ?? base.lembrete_janelas,
   };
+}
+
+async function nomeDoTenant(tenant: string): Promise<string> {
+  const row = await get<{ nome: string }>(
+    "SELECT nome FROM tenants WHERE tenant_id = ?",
+    [tenant],
+  ).catch(() => null);
+  return (row?.nome ?? "").trim();
 }
 
 function safeJson(text: string): unknown {

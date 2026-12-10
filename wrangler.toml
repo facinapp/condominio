@@ -8,19 +8,15 @@ binding = "DB"
 database_name = "db-condominio"
 database_id = "18fa6886-6615-48b7-853a-f46a3cd596f3"
 
-# Staging (workers.dev) — piloto, sem dado real. As vars que precisam de
-# valor real do Tales (FACIN_PIX_CHAVE, FACIN_WHATSAPP, FACIN_OWNER_PIN,
-# FACIN_JWT_SECRET) ficam AUSENTES de propósito: sem elas o código opera em
-# modo piloto e Pix/WhatsApp simplesmente não aparecem.
+# Staging (workers.dev). Pix e WhatsApp ficam de fora enquanto
+# FACIN_PIX_CHAVE, FACIN_WHATSAPP, FACIN_OWNER_PIN e FACIN_JWT_SECRET
+# não estiverem definidos.
 [vars]
 FACIN_TENANT_ID = "default"
 FACIN_SHOP_NAME = "Condomínio Piloto"
-# Cloudflare Access (Zero Trust) — aplicação do condomínio AINDA NÃO EXISTE.
-# Será criada depois do deploy do staging (time facin, destinos
-# /api/owner/* + /painel*, Google + One-time PIN). Até lá, o placeholder
-# abaixo conta como "Access não configurado" (ver lib/access.ts e
-# lib/auth.ts) e o painel segue em modo piloto aberto até o PIN existir.
-# NUNCA inventar um AUD: cada aplicação tem o seu, criado no dashboard.
+# O Access protege as páginas do painel. As rotas do síndico aceitam
+# o JWT do Access ou o token da conta/PIN. Sem credencial, 401.
+# Não alterar CF_ACCESS_AUD: ele identifica a aplicação deste produto.
 CF_ACCESS_TEAM_DOMAIN = "facin.cloudflareaccess.com"
 CF_ACCESS_AUD = "e453fc270f016225607833e1267c77d32720c9bef93e51d06292899537427de9"
 

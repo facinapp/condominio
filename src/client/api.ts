@@ -1,5 +1,36 @@
 /** Cliente HTTP mínimo do facin-condominio (fetch + JSON). */
 
+const INGLES: Record<string, string> = {
+  "Failed to fetch": "Não consegui falar com o condomínio agora. Confira a conexão e tente de novo.",
+  "NetworkError when attempting to fetch resource.": "Não consegui falar com o condomínio agora. Confira a conexão e tente de novo.",
+  "Load failed": "Não consegui falar com o condomínio agora. Confira a conexão e tente de novo.",
+  Unauthorized: "Entre de novo para continuar.",
+  Forbidden: "Você não pode ver isso neste condomínio.",
+  "Not Found": "Não encontrei o que você pediu.",
+  "Internal Server Error": "Algo saiu do esperado. Tente de novo.",
+};
+
+export function mensagemDeErro(e: unknown): string {
+  const msg = e instanceof Error ? e.message : "";
+  if (!msg || msg === "Failed to fetch" || msg.includes("NetworkError") || msg === "Load failed") {
+    return "Não consegui falar com o condomínio agora. Confira a conexão e tente de novo.";
+  }
+  return INGLES[msg] ?? msg;
+}
+
+function textoHttp(status: number, data: unknown): string {
+  const bruto = typeof (data as { error?: unknown })?.error === "string"
+    ? (data as { error: string }).error
+    : "";
+  if (bruto && INGLES[bruto]) return INGLES[bruto];
+  if (bruto) return bruto;
+  if (status === 401) return "Entre de novo para continuar.";
+  if (status === 403) return "Você não pode ver isso neste condomínio.";
+  if (status === 404) return "Não encontrei o que você pediu.";
+  if (status >= 500) return "Algo saiu do esperado. Tente de novo.";
+  return "Não consegui concluir agora. Tente de novo.";
+}
+
 const TOKEN_KEY = "facin_token";
 const TENANT_KEY = "facin_tenant";
 
@@ -38,7 +69,7 @@ export async function api<T>(method: string, path: string, body?: unknown): Prom
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `Erro ${res.status}`);
+    throw new Error(textoHttp(res.status, data));
   }
   return data as T;
 }
@@ -120,4 +151,54 @@ export interface FilaItem {
 export interface Categoria {
   id: string;
   label: string;
+}
+
+export interface DiaHorario {
+  aberto: boolean;
+  inicio: string;
+  fim: string;
+}
+
+export interface Loja {
+  tenant: string;
+  nome: string;
+  whatsapp: string;
+  endereco: string;
+  horarios: Record<string, DiaHorario>;
+}
+
+export interface MovimentoCaixa {
+  id: number;
+  tipo: string;
+  valor: number;
+  forma_pagamento: string;
+  descricao: string;
+}
+
+export interface CaixaDia {
+  total: number;
+  entradas: number;
+  saidas: number;
+  por_forma: Record<string, number>;
+  movimentos: MovimentoCaixa[];
+}
+
+export interface MensagemResumo {
+  id: number;
+  titulo: string;
+  mensagem: string;
+  envios: number;
+  enviados: number;
+}
+
+export interface MensagemDetalhe {
+  id: number;
+  titulo: string;
+  envios: Array<{
+    id: number;
+    morador_name: string;
+    mensagem: string;
+    whatsapp_link: string;
+    status: string;
+  }>;
 }

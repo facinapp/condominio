@@ -195,7 +195,7 @@ export async function confirmarTaxa(
   await run(
     `INSERT INTO caixa_movimentos (tenant_id, data, tipo, valor, forma_pagamento, descricao, reserva_id)
      VALUES (?, ?, 'entrada', ?, ?, ?, ?)`,
-    [tenant, dataCaixa, reserva.taxa, forma, `Taxa reserva ${reserva.identifier} — ${reserva.area_name}`, reservaId],
+    [tenant, dataCaixa, reserva.taxa, forma, `Taxa da reserva ${reserva.identifier}, ${reserva.area_name}`, reservaId],
   );
   return { ok: true };
 }

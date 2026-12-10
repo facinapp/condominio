@@ -14,16 +14,35 @@ function nextWorkday(): string {
   return isoOf(d);
 }
 
-function setup(envExtra: Record<string, unknown> = {}) {
+async function setup(envExtra: Record<string, unknown> = {}, opts: { session?: boolean } = {}) {
   const { db } = makeTestDb();
   const app = createApp();
   const env = { DB: db as never, ...envExtra };
-  const req = async (path: string, init?: RequestInit, headers?: Record<string, string>) => {
+  const call = async (path: string, init?: RequestInit, headers?: Record<string, string>) => {
     const res = await app.request(path, { ...init, headers: { "content-type": "application/json", ...(headers ?? {}) } }, env);
     const body = await res.json().catch(() => ({}));
     return { res, body: body as Record<string, any> };
   };
-  return { app, env, req };
+  let token = "";
+  if (opts.session !== false) {
+    const criado = await call("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+    if (criado.res.status !== 200) {
+      throw new Error(`PIN de teste não foi criado: ${criado.res.status} ${JSON.stringify(criado.body)}`);
+    }
+    const login = await call("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+    if (login.res.status !== 200 || !login.body.token) {
+      throw new Error(`login de teste falhou: ${login.res.status}`);
+    }
+    token = login.body.token as string;
+  }
+  const req = async (path: string, init?: RequestInit, headers?: Record<string, string>) => {
+    const h = { ...(headers ?? {}) };
+    if (token && !h.authorization && !h["x-facin-tenant"]) {
+      h.authorization = `Bearer ${token}`;
+    }
+    return call(path, init, h);
+  };
+  return { app, env, req, token };
 }
 
 const RESERVA = (over: Record<string, unknown> = {}) => JSON.stringify({
@@ -42,7 +61,7 @@ const CHAMADO = (over: Record<string, unknown> = {}) => JSON.stringify({
 });
 
 test("API: seed do piloto carrega áreas, moradores e avisos", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const { res, body } = await req("/api/public/areas");
   assert.equal(res.status, 200);
   assert.equal(body.areas.length, 4);
@@ -53,10 +72,13 @@ test("API: seed do piloto carrega áreas, moradores e avisos", async () => {
   assert.ok(avisos.body.avisos.some((a: any) => a.fixado === 1));
   const loja = await req("/api/public/loja");
   assert.equal(loja.body.pix.configurado, false);
+  assert.equal(loja.body.nome, "Condomínio Piloto");
+  assert.equal(loja.body.endereco, "Rua das Palmeiras, 100");
+  assert.ok(loja.body.horarios);
 });
 
 test("API: chamado público cria CHM-N com unidade e categoria", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const { res, body } = await req("/api/public/chamados", { method: "POST", body: CHAMADO() });
   assert.equal(res.status, 201);
   assert.equal(body.identifier, "CHM-1");
@@ -68,7 +90,7 @@ test("API: chamado público cria CHM-N com unidade e categoria", async () => {
 });
 
 test("API: chamado rejeita telefone sem DDD, bloco e descrição curta", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const noDdd = await req("/api/public/chamados", { method: "POST", body: CHAMADO({ telefone: "99999-8888" }) });
   assert.equal(noDdd.res.status, 400);
   const noBloco = await req("/api/public/chamados", { method: "POST", body: CHAMADO({ bloco: "" }) });
@@ -78,7 +100,7 @@ test("API: chamado rejeita telefone sem DDD, bloco e descrição curta", async (
 });
 
 test("API: transições de chamado aberto -> em_andamento -> resolvido -> fechado", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const created = await req("/api/public/chamados", { method: "POST", body: CHAMADO() });
   const id = created.body.chamadoId as number;
   const skip = await req(`/api/owner/chamados/${id}/status`, { method: "PATCH", body: JSON.stringify({ status: "resolvido" }) });
@@ -101,7 +123,7 @@ test("API: transições de chamado aberto -> em_andamento -> resolvido -> fechad
 });
 
 test("API: reserva pública cria RSV-N com taxa do salão", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const { res, body } = await req("/api/public/reservas", { method: "POST", body: RESERVA() });
   assert.equal(res.status, 201);
   assert.equal(body.identifier, "RSV-1");
@@ -113,7 +135,7 @@ test("API: reserva pública cria RSV-N com taxa do salão", async () => {
 });
 
 test("API: reserva rejeita telefone sem DDD e área inválida", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const noDdd = await req("/api/public/reservas", { method: "POST", body: RESERVA({ telefone: "99999-8888" }) });
   assert.equal(noDdd.res.status, 400);
   const noApt = await req("/api/public/reservas", { method: "POST", body: RESERVA({ apartamento: "" }) });
@@ -123,7 +145,7 @@ test("API: reserva rejeita telefone sem DDD e área inválida", async () => {
 });
 
 test("API: disponibilidade lista horários livres da área", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const date = nextWorkday();
   const { res, body } = await req(`/api/public/disponibilidade?area_id=1&data=${date}`);
   assert.equal(res.status, 200);
@@ -131,7 +153,7 @@ test("API: disponibilidade lista horários livres da área", async () => {
 });
 
 test("API: conflito de horário na mesma área", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const date = nextWorkday();
   const first = await req("/api/public/reservas", { method: "POST", body: RESERVA({ data: date, hora: "10:00" }) });
   assert.equal(first.res.status, 201);
@@ -150,7 +172,7 @@ test("API: conflito de horário na mesma área", async () => {
 });
 
 test("API: aprovação e recusa de reserva", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const a = await req("/api/public/reservas", { method: "POST", body: RESERVA({ hora: "10:00" }) });
   const b = await req("/api/public/reservas", {
     method: "POST",
@@ -169,7 +191,7 @@ test("API: aprovação e recusa de reserva", async () => {
 });
 
 test("API: avisos e aviso fixado no topo", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const created = await req("/api/owner/avisos", {
     method: "POST",
     body: JSON.stringify({ titulo: "Assembleia", texto: "Reunião no salão às 19h.", fixado: true }),
@@ -181,26 +203,31 @@ test("API: avisos e aviso fixado no topo", async () => {
 });
 
 test("API: filtro por tenant_id isola os dados", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   await req("/api/public/chamados", { method: "POST", body: CHAMADO() });
   await req("/api/public/reservas", { method: "POST", body: RESERVA() });
   const mine = await req("/api/owner/chamados");
   assert.equal(mine.body.chamados.length, 1);
-  const other = await req("/api/owner/chamados", undefined, { "x-facin-tenant": "outro-condo" });
+  await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "2468" }) }, { "x-facin-tenant": "outro-condo" });
+  const outroLogin = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "2468" }) }, { "x-facin-tenant": "outro-condo" });
+  assert.equal(outroLogin.res.status, 200);
+  const outro = { "x-facin-tenant": "outro-condo", authorization: `Bearer ${outroLogin.body.token}` };
+  const other = await req("/api/owner/chamados", undefined, outro);
+  assert.equal(other.res.status, 200);
   assert.equal(other.body.chamados.length, 0);
-  const otherRes = await req("/api/owner/reservas", undefined, { "x-facin-tenant": "outro-condo" });
+  const otherRes = await req("/api/owner/reservas", undefined, outro);
   assert.equal(otherRes.body.reservas.length, 0);
   const area = await req("/api/owner/areas", {
     method: "POST",
     body: JSON.stringify({ name: "Área secreta", taxa: 10, duration_min: 60 }),
-  }, { "x-facin-tenant": "outro-condo" });
+  }, outro);
   assert.equal(area.res.status, 201);
   const mineAreas = await req("/api/public/areas");
   assert.ok(!mineAreas.body.areas.some((a: any) => a.name === "Área secreta"));
 });
 
 test("API: caixa do dia com taxa confirmada e lançamento avulso", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const date = nextWorkday();
   const created = await req("/api/public/reservas", { method: "POST", body: RESERVA({ data: date }) });
   const id = created.body.reserva.id as number;
@@ -225,7 +252,7 @@ test("API: caixa do dia com taxa confirmada e lançamento avulso", async () => {
 });
 
 test("API: PIN setup, login e bloqueio após criar", async () => {
-  const { req } = setup();
+  const { req } = await setup({}, { session: false });
   const status0 = await req("/api/owner/status");
   assert.equal(status0.body.hasPin, false);
   const setupPin = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1234" }) });
@@ -244,7 +271,7 @@ test("API: PIN setup, login e bloqueio após criar", async () => {
 });
 
 test("API: configurações salvam nome e antecedência", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const put = await req("/api/settings", {
     method: "PUT",
     body: JSON.stringify({ nome: "Residencial Verde", antecedencia_minima_min: 120 }),
@@ -257,7 +284,7 @@ test("API: configurações salvam nome e antecedência", async () => {
 });
 
 test("API: cadastro multi-tenant cria seed próprio", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const cad = await req("/api/auth/cadastro", {
     method: "POST",
     body: JSON.stringify({
@@ -271,10 +298,30 @@ test("API: cadastro multi-tenant cria seed próprio", async () => {
   assert.equal(areas.body.areas.length, 4);
   const avisos = await req("/api/public/avisos", undefined, { "x-facin-tenant": cad.body.tenant });
   assert.equal(avisos.body.avisos.length, 3);
+  const ajustes = await req("/api/settings", undefined, {
+    "x-facin-tenant": cad.body.tenant,
+    authorization: `Bearer ${cad.body.token}`,
+  });
+  assert.equal(ajustes.res.status, 200);
+  assert.equal(ajustes.body.nome, "Residencial Aurora");
+  const salvo = await req("/api/settings", {
+    method: "PUT",
+    body: JSON.stringify({ nome: "Aurora Residencial" }),
+  }, {
+    "x-facin-tenant": cad.body.tenant,
+    authorization: `Bearer ${cad.body.token}`,
+  });
+  assert.equal(salvo.res.status, 200);
+  assert.equal(salvo.body.settings.nome, "Aurora Residencial");
+  const deNovo = await req("/api/settings", undefined, {
+    "x-facin-tenant": cad.body.tenant,
+    authorization: `Bearer ${cad.body.token}`,
+  });
+  assert.equal(deNovo.body.nome, "Aurora Residencial");
 });
 
 test("API: troca de slug atualiza tenant e mantém isolamento", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const cad = await req("/api/auth/cadastro", {
     method: "POST",
     body: JSON.stringify({
@@ -292,14 +339,33 @@ test("API: troca de slug atualiza tenant e mantém isolamento", async () => {
   }, { "x-facin-tenant": oldTenant, authorization: `Bearer ${cad.body.token}` });
   assert.equal(slug.res.status, 200);
   assert.equal(slug.body.tenant, "torre-sul-novo");
-  const chamados = await req("/api/owner/chamados", undefined, { "x-facin-tenant": "torre-sul-novo" });
+  const deNovo = await req("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email: "admin@exemplo.com", senha: "senha12" }),
+  });
+  assert.equal(deNovo.res.status, 200);
+  const chamados = await req("/api/owner/chamados", undefined, {
+    "x-facin-tenant": "torre-sul-novo",
+    authorization: `Bearer ${deNovo.body.token}`,
+  });
+  assert.equal(chamados.res.status, 200);
   assert.equal(chamados.body.chamados.length, 1);
-  const old = await req("/api/owner/chamados", undefined, { "x-facin-tenant": oldTenant });
+  await req("/api/owner/setup", {
+    method: "POST", body: JSON.stringify({ pin: "9753" }),
+  }, { "x-facin-tenant": oldTenant });
+  const antigo = await req("/api/owner/login", {
+    method: "POST", body: JSON.stringify({ pin: "9753" }),
+  }, { "x-facin-tenant": oldTenant });
+  const old = await req("/api/owner/chamados", undefined, {
+    "x-facin-tenant": oldTenant,
+    authorization: `Bearer ${antigo.body.token}`,
+  });
+  assert.equal(old.res.status, 200);
   assert.equal(old.body.chamados.length, 0);
 });
 
 test("API: opt-out do morador impede fila de WhatsApp", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const created = await req("/api/public/chamados", { method: "POST", body: CHAMADO() });
   const id = created.body.chamadoId as number;
   const lista = await req("/api/owner/chamados");
@@ -318,7 +384,7 @@ test("API: opt-out do morador impede fila de WhatsApp", async () => {
 });
 
 test("API: lembretes de reserva entram na fila ao aprovar", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const created = await req("/api/public/reservas", { method: "POST", body: RESERVA() });
   const id = created.body.reserva.id as number;
   await req(`/api/owner/reservas/${id}/status`, { method: "PATCH", body: JSON.stringify({ status: "aprovada" }) });
@@ -328,7 +394,7 @@ test("API: lembretes de reserva entram na fila ao aprovar", async () => {
 });
 
 test("API: privacidade e health respondem", async () => {
-  const { req } = setup();
+  const { req } = await setup();
   const { res, body } = await req("/api/health");
   assert.equal(res.status, 200);
   assert.equal(body.app, "facin-condominio");
@@ -336,37 +402,67 @@ test("API: privacidade e health respondem", async () => {
   assert.equal(priv.res.status, 200);
 });
 
-test("guarda: com AUD placeholder, /api/owner/* segue em modo piloto aberto", async () => {
-  const { req } = setup({
-    CF_ACCESS_TEAM_DOMAIN: "facin.cloudflareaccess.com",
-    CF_ACCESS_AUD: "PREENCHER_APOS_ACCESS",
-  });
-  const resumo = await req("/api/owner/resumo");
-  assert.equal(resumo.res.status, 200);
+test("guarda: sem credencial, rotas do síndico respondem 401", async () => {
+  const { req } = await setup({}, { session: false });
+  assert.equal((await req("/api/owner/resumo")).res.status, 401);
+  assert.equal((await req("/api/owner/areas")).res.status, 401);
+  assert.equal((await req("/api/settings")).res.status, 401);
+  assert.equal((await req("/api/lembretes")).res.status, 401);
   const pub = await req("/api/public/areas");
   assert.equal(pub.res.status, 200);
 });
 
-test("guarda: com Access configurado, /api/owner/* sem JWT é 401; rotas públicas seguem 200", async () => {
-  const { req } = setup({
+test("guarda: AUD placeholder não abre as rotas do síndico", async () => {
+  const { req } = await setup({
+    CF_ACCESS_TEAM_DOMAIN: "facin.cloudflareaccess.com",
+    CF_ACCESS_AUD: "PREENCHER_APOS_ACCESS",
+  }, { session: false });
+  assert.equal((await req("/api/owner/resumo")).res.status, 401);
+  assert.equal((await req("/api/public/areas")).res.status, 200);
+});
+
+test("guarda: Access ligado aceita conta ou PIN e recusa o resto", async () => {
+  const { req } = await setup({
     CF_ACCESS_TEAM_DOMAIN: "facin.cloudflareaccess.com",
     CF_ACCESS_AUD: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+  }, { session: false });
+  assert.equal((await req("/api/owner/resumo")).res.status, 401);
+  assert.equal((await req("/api/owner/caixa")).res.status, 401);
+
+  const conta = await req("/api/auth/cadastro", {
+    method: "POST",
+    body: JSON.stringify({
+      email: "sindico@aurora.com", senha: "senha12", nome_condominio: "Residencial Aurora",
+    }),
   });
-  const resumo = await req("/api/owner/resumo");
-  assert.equal(resumo.res.status, 401);
-  const caixa = await req("/api/owner/caixa");
-  assert.equal(caixa.res.status, 401);
+  assert.equal(conta.res.status, 201);
+  const dono = await req("/api/owner/resumo", undefined, {
+    authorization: `Bearer ${conta.body.token}`,
+    "x-facin-tenant": conta.body.tenant,
+  });
+  assert.equal(dono.res.status, 200);
+
+  const outra = await req("/api/auth/cadastro", {
+    method: "POST",
+    body: JSON.stringify({
+      email: "admin@torre.com", senha: "senha12", nome_condominio: "Torre Norte",
+    }),
+  });
+  const cruzado = await req("/api/owner/resumo", undefined, {
+    authorization: `Bearer ${conta.body.token}`,
+    "x-facin-tenant": outra.body.tenant,
+  });
+  assert.ok(cruzado.res.status === 401 || cruzado.res.status === 403);
+
+  const pinSetup = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+  assert.equal(pinSetup.res.status, 200);
+  const pin = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+  assert.equal(pin.res.status, 200);
+  const comPin = await req("/api/owner/chamados", undefined, { authorization: `Bearer ${pin.body.token}` });
+  assert.equal(comPin.res.status, 200);
+
   const pub = await req("/api/public/areas");
   assert.equal(pub.res.status, 200);
   assert.equal(pub.body.areas.length, 4);
-  const health = await req("/api/health");
-  assert.equal(health.res.status, 200);
-});
-
-test("guarda: sem Access configurado, rotas do síndico seguem em modo piloto aberto", async () => {
-  const { req } = setup();
-  const resumo = await req("/api/owner/resumo");
-  assert.equal(resumo.res.status, 200);
-  const areas = await req("/api/owner/areas");
-  assert.equal(areas.res.status, 200);
+  assert.equal((await req("/api/health")).res.status, 200);
 });

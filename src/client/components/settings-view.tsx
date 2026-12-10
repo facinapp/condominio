@@ -1,150 +1,161 @@
-/** Ajustes — áreas, taxas, expediente e slug. */
 import { useEffect, useState } from "preact/hooks";
-import { api, type Area } from "../api";
+import { api, mensagemDeErro, type DiaHorario } from "../api";
+import { DIAS_CURTOS } from "../lib/horarios";
+import { useRecurso } from "../lib/use-recurso";
+import { Esqueleto } from "./ui/esqueleto";
+import { EstadoErro } from "./ui/estado-erro";
+import { Campo, Tela } from "./ui/tela";
 
-function formatBRL(value: number): string {
-  return (value ?? 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+interface Ajustes {
+  nome: string;
+  whatsapp: string;
+  endereco: string;
+  antecedencia_minima_min: number;
+  intervalo_min: number;
+  horarios: Record<string, DiaHorario>;
+  tenant: string;
+  dias_semana?: string[];
 }
 
 export function SettingsView() {
+  const recurso = useRecurso(() => api<Ajustes>("GET", "/api/settings"), []);
   const [nome, setNome] = useState("");
   const [whatsapp, setWhatsapp] = useState("");
   const [endereco, setEndereco] = useState("");
   const [antecedencia, setAntecedencia] = useState(60);
   const [intervalo, setIntervalo] = useState(60);
-  const [areas, setAreas] = useState<Area[]>([]);
-  const [novaArea, setNovaArea] = useState({ name: "", description: "", taxa: 0, duration_min: 120 });
+  const [horarios, setHorarios] = useState<Record<string, DiaHorario>>({});
   const [slug, setSlug] = useState("");
   const [tenant, setTenant] = useState("");
+  const [pronto, setPronto] = useState(false);
   const [erro, setErro] = useState("");
   const [ok, setOk] = useState("");
+  const [salvando, setSalvando] = useState(false);
 
-  async function carregar() {
-    try {
-      const s = await api<{
-        nome: string; whatsapp: string; endereco: string;
-        antecedencia_minima_min: number; intervalo_min: number; tenant: string;
-      }>("GET", "/api/settings");
-      setNome(s.nome);
-      setWhatsapp(s.whatsapp);
-      setEndereco(s.endereco);
-      setAntecedencia(s.antecedencia_minima_min);
-      setIntervalo(s.intervalo_min);
-      setTenant(s.tenant);
-      setSlug(s.tenant === "default" ? "" : s.tenant);
-      const a = await api<{ areas_comuns: Area[] }>("GET", "/api/owner/areas");
-      setAreas(a.areas_comuns);
-    } catch (e) {
-      setErro((e as Error).message);
+  useEffect(() => {
+    if (recurso.data && !pronto) {
+      setNome(recurso.data.nome);
+      setWhatsapp(recurso.data.whatsapp);
+      setEndereco(recurso.data.endereco);
+      setAntecedencia(recurso.data.antecedencia_minima_min);
+      setIntervalo(recurso.data.intervalo_min);
+      setHorarios(recurso.data.horarios);
+      setTenant(recurso.data.tenant);
+      setSlug(recurso.data.tenant === "default" ? "" : recurso.data.tenant);
     }
-  }
+  }, [recurso.data, pronto]);
 
-  useEffect(() => { carregar(); }, []);
+  function mudarDia(indice: number, patch: Partial<DiaHorario>) {
+    setPronto(true);
+    setHorarios((atual) => ({
+      ...atual,
+      [String(indice)]: { ...atual[String(indice)], ...patch },
+    }));
+  }
 
   async function salvar() {
     setErro("");
     setOk("");
+    setSalvando(true);
     try {
       await api("PUT", "/api/settings", {
-        nome, whatsapp, endereco,
+        nome,
+        whatsapp,
+        endereco,
         antecedencia_minima_min: antecedencia,
         intervalo_min: intervalo,
+        horarios,
       });
-      setOk("Configurações salvas.");
+      setOk("Ajustes salvos.");
+      recurso.recarregar();
     } catch (e) {
-      setErro((e as Error).message);
+      setErro(mensagemDeErro(e));
+    } finally {
+      setSalvando(false);
     }
   }
 
-  async function criarArea() {
-    setErro("");
-    try {
-      await api("POST", "/api/owner/areas", { ...novaArea, ativo: 1 });
-      setNovaArea({ name: "", description: "", taxa: 0, duration_min: 120 });
-      await carregar();
-    } catch (e) {
-      setErro((e as Error).message);
-    }
-  }
-
-  async function trocarSlug() {
+  async function trocarEndereco() {
     setErro("");
     setOk("");
     try {
-      const r = await api<{ tenant: string }>("POST", "/api/auth/slug", { slug });
-      setTenant(r.tenant);
-      setOk(`Endereço público: /p/${r.tenant}`);
+      const resposta = await api<{ tenant: string }>("POST", "/api/auth/slug", { slug });
+      setTenant(resposta.tenant);
+      setOk(`Página do condomínio: /p/${resposta.tenant}`);
     } catch (e) {
-      setErro((e as Error).message);
+      setErro(mensagemDeErro(e));
     }
   }
 
+  const dias = recurso.data?.dias_semana ?? DIAS_CURTOS;
+
   return (
-    <div>
-      <h1 style={{ fontSize: 24, margin: "8px 0 4px" }}>Ajustes</h1>
-      {erro && <p style={{ color: "#8B1D1D" }}>{erro}</p>}
-      {ok && <p style={{ color: "#0D4F2F", background: "#E3F1EA", borderRadius: 12, padding: 12 }}>{ok}</p>}
-
-      <label class="label">Nome do condomínio</label>
-      <input class="field" value={nome} onInput={(e) => setNome((e.target as HTMLInputElement).value)} />
-      <div style={{ marginTop: 12 }}>
-        <label class="label">WhatsApp da administração</label>
-        <input class="field" value={whatsapp} onInput={(e) => setWhatsapp((e.target as HTMLInputElement).value)} placeholder="Piloto — sem número real" />
-      </div>
-      <div style={{ marginTop: 12 }}>
-        <label class="label">Endereço</label>
-        <input class="field" value={endereco} onInput={(e) => setEndereco((e.target as HTMLInputElement).value)} />
-      </div>
-      <div style={{ display: "flex", gap: 12, marginTop: 12 }}>
-        <div style={{ flex: 1 }}>
-          <label class="label">Antecedência (min)</label>
-          <input class="field" type="number" value={antecedencia} onInput={(e) => setAntecedencia(Number((e.target as HTMLInputElement).value))} />
-        </div>
-        <div style={{ flex: 1 }}>
-          <label class="label">Intervalo (min)</label>
-          <input class="field" type="number" value={intervalo} onInput={(e) => setIntervalo(Number((e.target as HTMLInputElement).value))} />
-        </div>
-      </div>
-      <button class="btn-primary" style={{ marginTop: 16 }} onClick={salvar}>Salvar</button>
-
-      <h2 style={{ fontSize: 18, margin: "28px 0 12px" }}>Áreas comuns</h2>
-      {areas.map((a) => (
-        <div key={a.id} class="card" style={{ marginBottom: 12 }}>
-          <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <p style={{ margin: 0, fontWeight: 600 }}>{a.name}</p>
-            <p class="font-mono" style={{ margin: 0, fontWeight: 700 }}>{a.taxa > 0 ? formatBRL(a.taxa) : "Sem taxa"}</p>
+    <Tela titulo="Ajustes" subtitulo="Nome, telefone, endereço e o horário da administração.">
+      {recurso.carregando && <Esqueleto />}
+      {recurso.erro && <EstadoErro mensagem={recurso.erro} onTentar={recurso.recarregar} />}
+      {recurso.data && (
+        <div>
+          <div class="card">
+            <Campo id="nome" rotulo="Nome do condomínio">
+              <input id="nome" class="field" value={nome} onInput={(e) => { setPronto(true); setNome((e.target as HTMLInputElement).value); }} />
+            </Campo>
+            <Campo id="whats" rotulo="Telefone da administração">
+              <input id="whats" class="field" inputMode="tel" placeholder="(81) 99999-0000" value={whatsapp} onInput={(e) => { setPronto(true); setWhatsapp((e.target as HTMLInputElement).value); }} />
+            </Campo>
+            <Campo id="endereco" rotulo="Endereço">
+              <input id="endereco" class="field" value={endereco} onInput={(e) => { setPronto(true); setEndereco((e.target as HTMLInputElement).value); }} />
+            </Campo>
+            <div class="duas">
+              <Campo id="antecedencia" rotulo="Antecedência (min)">
+                <input id="antecedencia" class="field" inputMode="numeric" value={antecedencia} onInput={(e) => { setPronto(true); setAntecedencia(Number((e.target as HTMLInputElement).value)); }} />
+              </Campo>
+              <Campo id="intervalo" rotulo="Intervalo (min)">
+                <input id="intervalo" class="field" inputMode="numeric" value={intervalo} onInput={(e) => { setPronto(true); setIntervalo(Number((e.target as HTMLInputElement).value)); }} />
+              </Campo>
+            </div>
+            <h2 class="secao">Horário da administração</h2>
+            {dias.map((dia, indice) => {
+              const item = horarios[String(indice)] ?? { aberto: false, inicio: "08:00", fim: "18:00" };
+              return (
+                <div key={dia} class="dia">
+                  <div class="linha">
+                    <span style={{ fontWeight: 600 }}>{dia}</span>
+                    <button type="button" class="btn-secondary dia-toggle" onClick={() => mudarDia(indice, { aberto: !item.aberto })}>
+                      {item.aberto ? "Aberto" : "Fechado"}
+                    </button>
+                  </div>
+                  {item.aberto && (
+                    <div class="duas">
+                      <Campo id={`ini-${indice}`} rotulo="Abre">
+                        <input id={`ini-${indice}`} class="field" value={item.inicio} onInput={(e) => mudarDia(indice, { inicio: (e.target as HTMLInputElement).value })} />
+                      </Campo>
+                      <Campo id={`fim-${indice}`} rotulo="Fecha">
+                        <input id={`fim-${indice}`} class="field" value={item.fim} onInput={(e) => mudarDia(indice, { fim: (e.target as HTMLInputElement).value })} />
+                      </Campo>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            {erro && <p class="aviso-erro">{erro}</p>}
+            {ok && <p class="aviso-ok">{ok}</p>}
+            <button type="button" class="btn-primary" style={{ marginTop: 16 }} disabled={salvando} onClick={salvar}>
+              {salvando ? "Salvando..." : "Salvar ajustes"}
+            </button>
           </div>
-          <p style={{ margin: "4px 0 0", color: "#57534C", fontSize: 14 }}>{a.duration_min} min</p>
-        </div>
-      ))}
-      <div class="card">
-        <p style={{ margin: "0 0 12px", fontWeight: 600 }}>Nova área</p>
-        <label class="label">Nome</label>
-        <input class="field" value={novaArea.name} onInput={(e) => setNovaArea({ ...novaArea, name: (e.target as HTMLInputElement).value })} />
-        <div style={{ marginTop: 12 }}>
-          <label class="label">Descrição</label>
-          <input class="field" value={novaArea.description} onInput={(e) => setNovaArea({ ...novaArea, description: (e.target as HTMLInputElement).value })} />
-        </div>
-        <div style={{ display: "flex", gap: 12, marginTop: 12 }}>
-          <div style={{ flex: 1 }}>
-            <label class="label">Taxa (R$)</label>
-            <input class="field" type="number" value={novaArea.taxa} onInput={(e) => setNovaArea({ ...novaArea, taxa: Number((e.target as HTMLInputElement).value) })} />
-          </div>
-          <div style={{ flex: 1 }}>
-            <label class="label">Duração (min)</label>
-            <input class="field" type="number" value={novaArea.duration_min} onInput={(e) => setNovaArea({ ...novaArea, duration_min: Number((e.target as HTMLInputElement).value) })} />
-          </div>
-        </div>
-        <button class="btn-secondary" style={{ marginTop: 16 }} disabled={!novaArea.name} onClick={criarArea}>Criar área</button>
-      </div>
 
-      <h2 style={{ fontSize: 18, margin: "28px 0 12px" }}>Endereço público</h2>
-      <p style={{ color: "#57534C", fontSize: 14 }}>Atual: /p/{tenant}</p>
-      <label class="label">Slug</label>
-      <input class="field" value={slug} onInput={(e) => setSlug((e.target as HTMLInputElement).value.toLowerCase())} placeholder="residencial-palmeiras" />
-      <button class="btn-secondary" style={{ marginTop: 12 }} disabled={!slug || slug === tenant} onClick={trocarSlug}>
-        Trocar slug
-      </button>
-    </div>
+          <h2 class="secao">Endereço da página</h2>
+          <div class="card">
+            <p class="meta">Atual: /p/{tenant || "…"}</p>
+            <Campo id="endereco-pagina" rotulo="Endereço curto">
+              <input id="endereco-pagina" class="field" value={slug} placeholder="residencial-palmeiras" onInput={(e) => setSlug((e.target as HTMLInputElement).value.toLowerCase())} />
+            </Campo>
+            <button type="button" class="btn-secondary" style={{ marginTop: 12 }} disabled={!slug || slug === tenant} onClick={trocarEndereco}>
+              Salvar endereço
+            </button>
+          </div>
+        </div>
+      )}
+    </Tela>
   );
 }

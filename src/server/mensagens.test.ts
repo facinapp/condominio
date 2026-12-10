@@ -41,12 +41,24 @@ test("mensagens: criar campanha manual respeita opt-out", async () => {
     return { res, body: body as Record<string, any> };
   };
   await req("/api/public/areas");
-  const moradores = await req("/api/owner/moradores");
+  const setupPin = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+  assert.equal(setupPin.res.status, 200);
+  const login = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+  assert.equal(login.res.status, 200);
+  const auth = async (path: string, init?: RequestInit) => {
+    const res = await app.request(path, {
+      ...init,
+      headers: { "content-type": "application/json", authorization: `Bearer ${login.body.token}` },
+    }, env);
+    const body = await res.json().catch(() => ({}));
+    return { res, body: body as Record<string, any> };
+  };
+  const moradores = await auth("/api/owner/moradores");
   const id = moradores.body.moradores[0].id as number;
-  await req(`/api/owner/moradores/${id}/opt-out`, {
+  await auth(`/api/owner/moradores/${id}/opt-out`, {
     method: "POST", body: JSON.stringify({ nao_receber_whatsapp: true }),
   });
-  const created = await req("/api/mensagens", {
+  const created = await auth("/api/mensagens", {
     method: "POST",
     body: JSON.stringify({ titulo: "Aviso geral", mensagem: "Oi, {nome}." }),
   });
