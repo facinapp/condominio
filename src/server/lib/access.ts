@@ -1,13 +1,10 @@
 /**
  * Cloudflare Access (Zero Trust) — validação do JWT no Worker.
  *
- * A aplicação Access do condomínio ainda NÃO existe: será criada depois
- * do deploy do staging (time facin, destinos /api/owner/* + /painel*,
- * Google + One-time PIN). Até lá o wrangler.toml traz
- * CF_ACCESS_AUD="PREENCHER_APOS_ACCESS" e o Access fica desligado: o
- * painel segue em modo piloto aberto até o PIN existir. A landing, a
- * /p/<slug> e a /privacidade NUNCA passam pelo Access — só as rotas do
- * síndico.
+ * O Access protege as páginas do painel. As rotas do síndico não dependem
+ * só dele: um JWT do Access válido ou o token da conta/PIN autorizam.
+ * CF_ACCESS_AUD="PREENCHER_APOS_ACCESS" conta como Access desligado.
+ * A landing, a /p/<slug> e a /privacidade nunca passam pelo Access.
  */
 
 /** Decodifica a parte payload de um JWT sem verificar (só para ler `kid`). */

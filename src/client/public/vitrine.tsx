@@ -1,87 +1,45 @@
-/** Página pública por condomínio — /p/<slug>. */
-import { useEffect, useState } from "preact/hooks";
-import { api, type Area, type Aviso } from "../api";
-import { formatISODateBR } from "../../shared/format";
+import { useState } from "preact/hooks";
+import { api, mensagemDeErro, type Area, type Aviso, type Loja } from "../api";
+import { useRecurso } from "../lib/use-recurso";
+import { FichaPublica } from "./ficha";
 
-function formatBRL(value: number): string {
-  return (value ?? 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-}
-
-function slugFromPath(): string {
-  const parts = window.location.pathname.split("/").filter(Boolean);
-  return parts[1] || "default";
+function enderecoDoCondominio(): string {
+  const partes = window.location.pathname.split("/").filter(Boolean);
+  return partes[1] || "default";
 }
 
 export function Vitrine() {
-  const slug = slugFromPath();
-  const [nome, setNome] = useState("");
-  const [areas, setAreas] = useState<Area[]>([]);
-  const [avisos, setAvisos] = useState<Aviso[]>([]);
-  const [erro, setErro] = useState("");
-
-  useEffect(() => {
-    const q = `?tenant=${encodeURIComponent(slug)}`;
-    api<{ nome: string }>("GET", `/api/public/loja${q}`)
-      .then((d) => setNome(d.nome || slug))
-      .catch((e) => setErro(e.message));
-    api<{ areas: Area[] }>("GET", `/api/public/areas${q}`)
-      .then((d) => setAreas(d.areas))
-      .catch(() => {});
-    api<{ avisos: Aviso[] }>("GET", `/api/public/avisos${q}`)
-      .then((d) => setAvisos(d.avisos))
-      .catch(() => {});
-  }, [slug]);
+  const endereco = enderecoDoCondominio();
+  const [tentativa, setTentativa] = useState(0);
+  const recurso = useRecurso(async () => {
+    const q = `?tenant=${encodeURIComponent(endereco)}`;
+    const [loja, areas, avisos] = await Promise.all([
+      api<Loja>("GET", `/api/public/loja${q}`),
+      api<{ areas: Area[] }>("GET", `/api/public/areas${q}`),
+      api<{ avisos: Aviso[] }>("GET", `/api/public/avisos${q}`),
+    ]);
+    return { loja, areas: areas.areas, avisos: avisos.avisos };
+  }, [endereco, tentativa]);
 
   return (
-    <div style={{ maxWidth: 480, margin: "0 auto", padding: "20px", minHeight: "100dvh" }}>
-      <header style={{ padding: "24px 0 8px" }}>
-        <p style={{ margin: 0, fontWeight: 700, fontSize: 28, color: "#12663D" }}>facin</p>
-        <h1 style={{ margin: "12px 0 8px", fontSize: 32, lineHeight: 1.15 }}>{nome || "Condomínio"}</h1>
-        <p style={{ margin: 0, color: "#4A4640", fontSize: 17 }}>
-          Veja os avisos e reserve as áreas deste condomínio.
-        </p>
+    <div class="casca">
+      <header style={{ paddingTop: 12 }}>
+        <p class="marca">facin</p>
+        <p class="kicker">Condomínio</p>
       </header>
-
-      <a
-        href={`/pedido?tenant=${encodeURIComponent(slug)}`}
-        class="btn-primary"
-        style={{ textDecoration: "none", margin: "20px 0" }}
-      >
+      <a href={`/pedido?tenant=${encodeURIComponent(endereco)}`} class="btn-primary" style={{ textDecoration: "none", margin: "8px 0 20px" }}>
         Abrir chamado ou reservar
       </a>
-
-      {erro && <p style={{ color: "#8B1D1D" }}>{erro}</p>}
-
-      <h2 style={{ fontSize: 20, margin: "28px 0 12px" }}>Avisos</h2>
-      {avisos.length === 0 && <p style={{ color: "#57534C" }}>Nenhum aviso no momento.</p>}
-      {avisos.map((a) => (
-        <div key={a.id} class="card" style={{ marginBottom: 12 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-            <p style={{ margin: 0, fontWeight: 600 }}>{a.titulo}</p>
-            {a.fixado === 1 && <span class="pill" style={{ background: "#E3F1EA", color: "#0D4F2F" }}>Fixado</span>}
-          </div>
-          <p style={{ margin: "8px 0 0", color: "#4A4640", fontSize: 15 }}>{a.texto}</p>
-          <p class="font-mono" style={{ margin: "8px 0 0", color: "#57534C", fontSize: 13 }}>{formatISODateBR(a.data)}</p>
-        </div>
-      ))}
-
-      <h2 style={{ fontSize: 20, margin: "28px 0 12px" }}>Áreas comuns</h2>
-      {areas.map((area) => (
-        <div key={area.id} class="card" style={{ marginBottom: 12 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
-            <div>
-              <p style={{ margin: 0, fontWeight: 600 }}>{area.name}</p>
-              <p style={{ margin: "4px 0 0", color: "#57534C", fontSize: 14 }}>{area.description}</p>
-            </div>
-            <p class="font-mono" style={{ margin: 0, fontWeight: 700 }}>
-              {area.taxa > 0 ? formatBRL(area.taxa) : "Sem taxa"}
-            </p>
-          </div>
-        </div>
-      ))}
-
-      <footer style={{ marginTop: 32, paddingTop: 16, borderTop: "1px solid #D4CEC2", color: "#57534C", fontSize: 14 }}>
-        <a href="/privacidade" style={{ color: "#12663D" }}>Política de Privacidade</a>
+      <FichaPublica
+        loja={recurso.data?.loja ?? null}
+        areas={recurso.data?.areas ?? []}
+        avisos={recurso.data?.avisos ?? []}
+        carregando={recurso.carregando}
+        erro={recurso.erro ? mensagemDeErro(new Error(recurso.erro)) : ""}
+        onTentar={() => setTentativa((n) => n + 1)}
+      />
+      <footer class="rodape-publico">
+        <a href="/privacidade">Política de Privacidade</a>
       </footer>
     </div>
   );

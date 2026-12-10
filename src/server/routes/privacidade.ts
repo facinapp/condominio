@@ -36,7 +36,7 @@ export const PRIVACIDADE_HTML = `<!doctype html>
 <main>
   <p class="marca">facin.app</p>
   <h1>Política de Privacidade</h1>
-  <p>condominio.facin.app é a plataforma de gestão para condomínios, com chamados, avisos e reservas.</p>
+  <p>condominio.facin.app reúne chamados, avisos e reservas do condomínio.</p>
 
   <h2>Dados que coletamos</h2>
   <ul>

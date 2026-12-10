@@ -140,7 +140,7 @@ export function Pedido() {
 
       {modo === "reserva" && passo === 1 && (
         <div>
-          <p style={{ color: "#57534C", marginBottom: 16 }}>Passo 1 de 3 — escolha a área</p>
+          <p style={{ color: "#57534C", marginBottom: 16 }}>Passo 1 de 3. Escolha a área</p>
           {areas.map((a) => (
             <button
               key={a.id}
@@ -164,7 +164,7 @@ export function Pedido() {
 
       {modo === "reserva" && passo === 2 && (
         <div>
-          <p style={{ color: "#57534C", marginBottom: 16 }}>Passo 2 de 3 — data e horário</p>
+          <p style={{ color: "#57534C", marginBottom: 16 }}>Passo 2 de 3. Data e horário</p>
           <label class="label">Data</label>
           <DateInput
             value={data}
@@ -197,7 +197,7 @@ export function Pedido() {
 
       {modo === "chamado" && passo === 1 && (
         <div>
-          <p style={{ color: "#57534C", marginBottom: 16 }}>Passo 1 de 3 — categoria</p>
+          <p style={{ color: "#57534C", marginBottom: 16 }}>Passo 1 de 3. Escolha a categoria</p>
           {categorias.map((c) => (
             <button
               key={c.id}
@@ -218,7 +218,7 @@ export function Pedido() {
 
       {modo === "chamado" && passo === 2 && (
         <div>
-          <p style={{ color: "#57534C", marginBottom: 16 }}>Passo 2 de 3 — descreva o problema</p>
+          <p style={{ color: "#57534C", marginBottom: 16 }}>Passo 2 de 3. Descreva o problema</p>
           <label class="label">Descrição</label>
           <textarea
             class="field"
@@ -234,7 +234,7 @@ export function Pedido() {
 
       {passo === 3 && (
         <div>
-          <p style={{ color: "#57534C", marginBottom: 16 }}>Passo 3 de 3 — seus dados</p>
+          <p style={{ color: "#57534C", marginBottom: 16 }}>Passo 3 de 3. Seus dados</p>
           <label class="label">Nome</label>
           <input class="field" value={nome} onInput={(e) => setNome((e.target as HTMLInputElement).value)} />
           <div style={{ marginTop: 12 }}>
