@@ -165,6 +165,39 @@ export interface Loja {
   whatsapp: string;
   endereco: string;
   horarios: Record<string, DiaHorario>;
+  marca?: boolean;
+}
+
+export interface PlanoEstado {
+  plano: "gratis" | "pago";
+  origem: string;
+  ativadoEm: string;
+  ativadoEmRotulo: string;
+  mes: string;
+  chamadosMes: number;
+  tetoChamados: number | null;
+  chamadosIlimitados: boolean;
+  unidades: number;
+  tetoUnidades: number | null;
+  unidadesIlimitadas: boolean;
+  carencia: boolean;
+  carenciaAte: string;
+  carenciaAteRotulo: string;
+  bloqueiaChamados: boolean;
+  bloqueiaUnidades: boolean;
+  marca: boolean;
+  usuarios: number;
+  tetoUsuarios: number;
+  faixasUnidades: number;
+  usuariosExtras: number;
+  proposta: {
+    planoMensal: string;
+    planoAnual: string;
+    faixaUnidades: string;
+    usuarioExtra: string;
+    aviso: string;
+  };
+  recursos: Array<{ id: string; nome: string; incluso: boolean }>;
 }
 
 export interface MovimentoCaixa {

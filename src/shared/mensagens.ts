@@ -60,6 +60,22 @@ export function reservaAprovadaMessage(opts: {
   );
 }
 
+/** Retorno de chamado, ainda enviado à mão pelo síndico. */
+export function chamadoRetornoMessage(opts: {
+  shopName: string;
+  clientName: string;
+  identifier: string;
+  categoria: string;
+  resposta: string;
+}): string {
+  const resposta = (opts.resposta ?? "").trim();
+  const complemento = resposta ? ` ${resposta}` : "";
+  return (
+    `Oi, ${primeiroNome(opts.clientName)}. Aqui é da administração do ${opts.shopName}. ` +
+    `Sobre o chamado ${opts.identifier} (${opts.categoria}): estamos cuidando disso.${complemento}`
+  );
+}
+
 /** Lembrete de reserva. */
 export function reservaLembreteMessage(opts: {
   shopName: string;

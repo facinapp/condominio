@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import { api, getToken, setToken } from "./api";
+import { api, getToken, setToken, type PlanoEstado } from "./api";
 import { LoginView } from "./components/login-view";
 import { Hoje } from "./components/hoje";
 import { ChamadoLista } from "./components/chamado-lista";
@@ -22,6 +22,9 @@ import { MensagemLista } from "./components/mensagem-lista";
 import { MensagemDetalhe } from "./components/mensagem-detalhe";
 import { MensagemNova } from "./components/mensagem-nova";
 import { SettingsView } from "./components/settings-view";
+import { PlanoView } from "./components/plano-view";
+import { AssembleiaView } from "./components/assembleia-view";
+import { FaixaPlano } from "./components/faixa-plano";
 import { Esqueleto } from "./components/ui/esqueleto";
 import { MODULOS, moduloAtivo, type Rota } from "./lib/modulos";
 
@@ -30,6 +33,7 @@ export function App() {
   const [checando, setChecando] = useState(true);
   const [rota, setRota] = useState<Rota>({ nome: "hoje" });
   const [nome, setNome] = useState("");
+  const [plano, setPlano] = useState<PlanoEstado | null>(null);
 
   useEffect(() => {
     if (!getToken()) {
@@ -50,6 +54,9 @@ export function App() {
     api<{ nome: string }>("GET", "/api/settings")
       .then((ajustes) => setNome(ajustes.nome))
       .catch(() => setNome(""));
+    api<PlanoEstado>("GET", "/api/owner/plano")
+      .then(setPlano)
+      .catch(() => setPlano(null));
   }, [logado, rota.nome]);
 
   function ir(proxima: Rota) {
@@ -102,6 +109,8 @@ export function App() {
           </button>
         ))}
       </nav>
+
+      {rota.nome !== "plano" && <FaixaPlano plano={plano} onAbrir={() => ir({ nome: "plano" })} />}
 
       {rota.nome === "hoje" && (
         <Hoje
@@ -163,6 +172,8 @@ export function App() {
       {rota.nome === "mensagem-nova" && (
         <MensagemNova onVoltar={() => ir({ nome: "mensagens" })} onCriada={(id) => ir({ nome: "mensagem", id })} />
       )}
+      {rota.nome === "assembleia" && <AssembleiaView onPlano={() => ir({ nome: "plano" })} />}
+      {rota.nome === "plano" && <PlanoView />}
       {rota.nome === "ajustes" && <SettingsView />}
     </div>
   );

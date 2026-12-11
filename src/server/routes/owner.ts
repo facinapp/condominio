@@ -18,6 +18,9 @@ import {
   carregarReservaFila, gerarFilaReserva, gerarFilaChamadoResolvido, cancelarFilaReserva,
 } from "../lib/lembretes.ts";
 import { ensureSeeded } from "../seed.ts";
+import { contarChamadoResolvido, painelPlano, registrarPlanoManual, podeNovaUnidade, podeNovaArea, podeNovaPessoaPainel, relatorioPeriodo, caixaPeriodo, recursoPago, MSG_RECURSO_PAGO } from "../lib/plg.ts";
+import { hashPin } from "../lib/owner-crypto.ts";
+import { waMeLink, chamadoRetornoMessage } from "../../shared/mensagens.ts";
 
 export const ownerRoutes = new Hono();
 
@@ -242,7 +245,7 @@ ownerRoutes.post("/api/owner/chamados", async (c) => {
     descricao: body.descricao ?? "",
     origem: "painel",
   });
-  if (!result.ok) return c.json({ error: result.error }, 400);
+  if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
   return c.json({ ok: true, identifier: result.identifier, chamadoId: result.chamadoId }, 201);
 });
 
@@ -263,6 +266,7 @@ ownerRoutes.patch("/api/owner/chamados/:id/status", async (c) => {
     [to, resposta, id, tenant],
   );
   if (to === "resolvido") {
+    await contarChamadoResolvido(tenant, id);
     const settings = await getSettings(tenant);
     const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio Piloto";
     const morador = await get<{ name: string; phone: string; nao_receber_whatsapp: number }>(
@@ -367,6 +371,14 @@ function crud(table: string, cols: string[], required: string[], defaults: Recor
         return c.json({ error: `Informe ${col}.` }, 400);
       }
     }
+    if (table === "moradores") {
+      const unidade = await podeNovaUnidade(tenant, String(body.bloco ?? ""), String(body.apartamento ?? ""));
+      if (!unidade.ok) return c.json({ error: unidade.error }, 403);
+    }
+    if (table === "areas_comuns") {
+      const area = await podeNovaArea(tenant);
+      if (!area.ok) return c.json({ error: area.error }, 403);
+    }
     const values = cols.map((col) => body[col] ?? defaults[col] ?? null);
     const res = await run(
       `INSERT INTO ${table} (tenant_id, ${cols.join(", ")}) VALUES (?, ${cols.map(() => "?").join(", ")})`,
@@ -381,6 +393,16 @@ function crud(table: string, cols: string[], required: string[], defaults: Recor
     if (!body) return c.json({ error: "Dados inválidos." }, 400);
     const sets = cols.filter((col) => body[col] !== undefined).map((col) => `${col} = ?`);
     if (sets.length === 0) return c.json({ error: "Nada para atualizar." }, 400);
+    if (table === "moradores" && (body.bloco !== undefined || body.apartamento !== undefined)) {
+      const atual = await get<{ bloco: string; apartamento: string }>(
+        "SELECT bloco, apartamento FROM moradores WHERE id = ? AND tenant_id = ?",
+        [Number(c.req.param("id")), tenant],
+      );
+      const bloco = body.bloco !== undefined ? String(body.bloco) : atual?.bloco ?? "";
+      const apartamento = body.apartamento !== undefined ? String(body.apartamento) : atual?.apartamento ?? "";
+      const unidade = await podeNovaUnidade(tenant, bloco, apartamento);
+      if (!unidade.ok) return c.json({ error: unidade.error }, 403);
+    }
     const values = cols.filter((col) => body[col] !== undefined).map((col) => body[col]);
     await run(
       `UPDATE ${table} SET ${sets.join(", ")}, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`,
@@ -418,4 +440,111 @@ ownerRoutes.post("/api/owner/moradores/:id/opt-out", async (c) => {
     [body?.nao_receber_whatsapp ? 1 : 0, Number(c.req.param("id")), tenant],
   );
   return c.json({ ok: true });
+});
+
+ownerRoutes.get("/api/owner/plano", async (c) => {
+  if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
+  return c.json(await painelPlano(tenantId(c)));
+});
+
+ownerRoutes.post("/api/owner/plano", async (c) => {
+  if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
+  const body = await c.req.json().catch(() => null) as { acao?: string } | null;
+  const acao = String(body?.acao ?? "");
+  const result = await registrarPlanoManual(tenantId(c), acao);
+  if (!result.ok) return c.json({ error: result.error }, 400);
+  return c.json({ ok: true, ...(await painelPlano(tenantId(c))) });
+});
+
+ownerRoutes.get("/api/owner/relatorio", async (c) => {
+  if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
+  const de = String(c.req.query("de") ?? "");
+  const ate = String(c.req.query("ate") ?? "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(de) || !/^\d{4}-\d{2}-\d{2}$/.test(ate) || de > ate) {
+    return c.json({ error: "Informe o período com data inicial e data final." }, 400);
+  }
+  const relatorio = await relatorioPeriodo(tenantId(c), de, ate);
+  if (!relatorio.ok) return c.json({ error: relatorio.error }, 403);
+  return c.json(relatorio);
+});
+
+ownerRoutes.get("/api/owner/caixa/periodo", async (c) => {
+  if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
+  const de = String(c.req.query("de") ?? "");
+  const ate = String(c.req.query("ate") ?? "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(de) || !/^\d{4}-\d{2}-\d{2}$/.test(ate) || de > ate) {
+    return c.json({ error: "Informe o período com data inicial e data final." }, 400);
+  }
+  const periodo = await caixaPeriodo(tenantId(c), de, ate);
+  if (!periodo.ok) return c.json({ error: periodo.error }, 403);
+  return c.json(periodo);
+});
+
+ownerRoutes.post("/api/owner/chamados/:id/retorno", async (c) => {
+  if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
+  const tenant = tenantId(c);
+  if (!(await recursoPago(tenant))) return c.json({ error: MSG_RECURSO_PAGO }, 403);
+  const chamado = await getChamado(tenant, Number(c.req.param("id")));
+  if (!chamado) return c.json({ error: "Chamado não encontrado." }, 404);
+  const morador = await get<{ nao_receber_whatsapp: number }>(
+    "SELECT COALESCE(nao_receber_whatsapp, 0) as nao_receber_whatsapp FROM moradores WHERE id = ? AND tenant_id = ?",
+    [chamado.morador_id, tenant],
+  );
+  if (morador?.nao_receber_whatsapp === 1) {
+    return c.json({ error: "Este morador pediu para não receber WhatsApp." }, 400);
+  }
+  const settings = await getSettings(tenant);
+  const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio";
+  const categoria = CATEGORIA_LABELS[chamado.categoria as Categoria] ?? chamado.categoria;
+  const mensagem = chamadoRetornoMessage({
+    shopName,
+    clientName: chamado.morador_name || "morador",
+    identifier: chamado.identifier,
+    categoria,
+    resposta: chamado.resposta,
+  });
+  await run(
+    `INSERT OR IGNORE INTO lembretes_fila (tenant_id, reserva_id, chamado_id, tipo, janela_min, mensagem, enviar_apos)
+     VALUES (?, NULL, ?, 'retorno_chamado', 0, ?, datetime('now'))`,
+    [tenant, chamado.id, mensagem],
+  );
+  return c.json({
+    ok: true,
+    mensagem,
+    whatsapp_link: waMeLink(chamado.morador_phone || "", mensagem),
+  });
+});
+
+ownerRoutes.get("/api/owner/equipe", async (c) => {
+  if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
+  const tenant = tenantId(c);
+  const plano = await painelPlano(tenant);
+  const pessoas = await query<{ id: number; email: string; nome: string; papel: string }>(
+    "SELECT id, email, nome, papel FROM tenant_contas WHERE tenant_id = ? ORDER BY id",
+    [tenant],
+  );
+  return c.json({ pessoas, usuarios: plano.usuarios, tetoUsuarios: plano.tetoUsuarios });
+});
+
+ownerRoutes.post("/api/owner/equipe", async (c) => {
+  if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
+  const tenant = tenantId(c);
+  const vaga = await podeNovaPessoaPainel(tenant);
+  if (!vaga.ok) return c.json({ error: vaga.error }, 403);
+  const body = await c.req.json().catch(() => null) as { email?: string; nome?: string; senha?: string; papel?: string } | null;
+  const email = String(body?.email ?? "").trim().toLowerCase();
+  const nome = String(body?.nome ?? "").trim();
+  const senha = String(body?.senha ?? "");
+  const papeis = ["sindico", "subsindico", "zelador", "porteiro", "administradora"];
+  const papel = papeis.includes(String(body?.papel ?? "")) ? String(body?.papel) : "zelador";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: "E-mail inválido." }, 400);
+  if (nome.length < 2) return c.json({ error: "Informe o nome." }, 400);
+  if (senha.length < 6) return c.json({ error: "A senha precisa de pelo menos 6 caracteres." }, 400);
+  const dupe = await get<{ email: string }>("SELECT email FROM tenant_contas WHERE email = ?", [email]);
+  if (dupe) return c.json({ error: "Este e-mail já tem acesso." }, 409);
+  await run(
+    "INSERT INTO tenant_contas (tenant_id, email, nome, senha_hash, papel) VALUES (?, ?, ?, ?, ?)",
+    [tenant, email, nome, await hashPin(senha), papel],
+  );
+  return c.json({ ok: true }, 201);
 });

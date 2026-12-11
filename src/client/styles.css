@@ -350,3 +350,30 @@ button.metrica { cursor: pointer; }
   line-height: 1.1;
   letter-spacing: -0.03em;
 }
+
+.assinatura {
+  margin: 28px 0 0;
+  text-align: center;
+  color: #57534C;
+  font-size: 13px;
+}
+
+.faixa {
+  border-radius: 12px;
+  padding: 16px;
+  margin: 12px 0;
+}
+.faixa-aviso { background: #FBF0D9; border: 1px solid #D6A146; }
+.faixa-pausa { background: #FBE6E4; border: 1px solid #C8524B; }
+.faixa .btn-secondary { margin-top: 12px; }
+
+.trilho {
+  height: 8px;
+  margin-top: 12px;
+  background: #E7E2D7;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.trilho-cheio { height: 100%; background: #12663D; border-radius: 999px; }
+.trilho-cheio.aviso { background: #D6A146; }
+.trilho-cheio.pausa { background: #C8524B; }

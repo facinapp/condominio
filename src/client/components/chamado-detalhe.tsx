@@ -16,6 +16,42 @@ const CAT: Record<string, string> = {
   outro: "Outro",
 };
 
+export function RetornoChamado(props: { id: number }) {
+  const [link, setLink] = useState("");
+  const [texto, setTexto] = useState("");
+  const [erro, setErro] = useState("");
+  const [salvando, setSalvando] = useState(false);
+
+  async function preparar() {
+    setErro("");
+    setSalvando(true);
+    try {
+      const resposta = await api<{ mensagem: string; whatsapp_link: string }>("POST", `/api/owner/chamados/${props.id}/retorno`);
+      setTexto(resposta.mensagem);
+      setLink(resposta.whatsapp_link);
+    } catch (e) {
+      setErro(mensagemDeErro(e));
+    } finally {
+      setSalvando(false);
+    }
+  }
+
+  return (
+    <div style={{ marginTop: 16 }}>
+      <button type="button" class="btn-secondary" disabled={salvando} onClick={preparar}>
+        {salvando ? "Preparando..." : "Preparar retorno no WhatsApp"}
+      </button>
+      {erro && <p class="aviso-erro">{erro}</p>}
+      {texto && <p class="meta">{texto}</p>}
+      {link && (
+        <a class="btn-primary" style={{ textDecoration: "none", marginTop: 12 }} href={link} target="_blank" rel="noreferrer">
+          Abrir no WhatsApp
+        </a>
+      )}
+    </div>
+  );
+}
+
 export function ChamadoDetalhe(props: { id: number; onVoltar: () => void }) {
   const recurso = useRecurso(() => api<Chamado>("GET", `/api/owner/chamados/${props.id}`), [props.id]);
   const [resposta, setResposta] = useState("");
@@ -90,6 +126,7 @@ export function ChamadoDetalhe(props: { id: number; onVoltar: () => void }) {
           {chamado.status === "fechado" && chamado.resposta && (
             <p class="meta" style={{ marginTop: 12 }}>{chamado.resposta}</p>
           )}
+          <RetornoChamado id={props.id} />
         </Cartao>
       )}
     </Tela>
