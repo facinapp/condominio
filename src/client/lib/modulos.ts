@@ -7,6 +7,8 @@ export type Modulo =
   | "moradores"
   | "areas"
   | "mensagens"
+  | "assembleia"
+  | "plano"
   | "ajustes";
 
 export type Rota =
@@ -33,6 +35,8 @@ export const MODULOS: { id: Modulo; nome: string }[] = [
   { id: "moradores", nome: "Moradores" },
   { id: "areas", nome: "Áreas comuns" },
   { id: "mensagens", nome: "Mensagens" },
+  { id: "assembleia", nome: "Assembleia" },
+  { id: "plano", nome: "Plano" },
   { id: "ajustes", nome: "Ajustes" },
 ];
 

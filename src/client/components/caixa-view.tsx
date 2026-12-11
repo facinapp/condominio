@@ -9,6 +9,61 @@ import { EstadoErro } from "./ui/estado-erro";
 import { EstadoVazio } from "./ui/estado-vazio";
 import { Campo, Tela } from "./ui/tela";
 
+function FechamentoPeriodo() {
+  const [de, setDe] = useState(formatDateInput(hojeISO().slice(0, 8) + "01"));
+  const [ate, setAte] = useState(formatDateInput(hojeISO()));
+  const [saldo, setSaldo] = useState<null | { entradas: number; saidas: number; saldo: number }>(null);
+  const [erro, setErro] = useState("");
+  const [travado, setTravado] = useState(false);
+
+  async function ver() {
+    const inicio = parseDateInput(de);
+    const fim = parseDateInput(ate);
+    if (!inicio || !fim) {
+      setErro("Informe as duas datas.");
+      return;
+    }
+    setErro("");
+    setTravado(false);
+    try {
+      const periodo = await api<{ entradas: number; saidas: number; saldo: number }>(
+        "GET",
+        `/api/owner/caixa/periodo?de=${inicio}&ate=${fim}`,
+      );
+      setSaldo(periodo);
+    } catch (e) {
+      const msg = mensagemDeErro(e);
+      setSaldo(null);
+      if (msg.includes("plano pago")) setTravado(true);
+      else setErro(msg);
+    }
+  }
+
+  return (
+    <div>
+      <h2 class="secao">Fechamento do período</h2>
+      <div class="card">
+        <div class="duas">
+          <Campo id="caixa-de" rotulo="De">
+            <DateInput id="caixa-de" value={de} onChange={setDe} />
+          </Campo>
+          <Campo id="caixa-ate" rotulo="Até">
+            <DateInput id="caixa-ate" value={ate} onChange={setAte} />
+          </Campo>
+        </div>
+        <button type="button" class="btn-secondary" style={{ marginTop: 12 }} onClick={ver}>Ver o período</button>
+        {erro && <p class="aviso-erro">{erro}</p>}
+        {travado && <p class="meta">O fechamento por período faz parte do plano pago. O caixa do dia continua aqui.</p>}
+        {saldo && (
+          <p class="meta">
+            Entradas {formatBRL(saldo.entradas)} · saídas {formatBRL(saldo.saidas)} · saldo {formatBRL(saldo.saldo)}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function hojeISO(): string {
   return new Date().toISOString().slice(0, 10);
 }
@@ -115,6 +170,8 @@ export function CaixaView() {
               {salvando ? "Lançando..." : "Lançar"}
             </button>
           </div>
+
+          <FechamentoPeriodo />
 
           <h2 class="secao">Movimentos</h2>
           {caixa.movimentos.length === 0 ? (

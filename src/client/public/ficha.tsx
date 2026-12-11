@@ -89,6 +89,9 @@ export function FichaPublica(props: {
           ))}
         </section>
       )}
+      {props.loja?.marca && (
+        <p class="assinatura">Atendimento do condomínio com o facin</p>
+      )}
     </div>
   );
 }

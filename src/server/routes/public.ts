@@ -12,6 +12,7 @@ import { createChamado, CATEGORIAS, CATEGORIA_LABELS } from "../lib/chamados.ts"
 import { carregarReservaFila, gerarFilaReserva } from "../lib/lembretes.ts";
 import { isValidDateBR, minutesToTime } from "../../shared/format.ts";
 import { ensureSeeded } from "../seed.ts";
+import { avisoAindaFixado, mostrarMarca } from "../lib/plg.ts";
 
 export const publicRoutes = new Hono();
 
@@ -29,6 +30,7 @@ publicRoutes.get("/api/public/loja", async (c) => {
     pix: {
       configurado: Boolean(c.env?.FACIN_PIX_CHAVE && c.env?.FACIN_PIX_NOME && c.env?.FACIN_PIX_CIDADE),
     },
+    marca: await mostrarMarca(tenant),
   });
 });
 
@@ -45,12 +47,23 @@ publicRoutes.get("/api/public/areas", async (c) => {
 publicRoutes.get("/api/public/avisos", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
-  const rows = await query(
-    `SELECT id, titulo, texto, data, fixado FROM avisos
+  const rows = await query<{ id: number; titulo: string; texto: string; data: string; fixado: number; created_at?: string }>(
+    `SELECT id, titulo, texto, data, fixado, created_at FROM avisos
      WHERE tenant_id = ? ORDER BY fixado DESC, data DESC, id DESC`,
     [tenant],
   );
-  return c.json({ avisos: rows });
+  const agora = new Date();
+  const avisos = [];
+  for (const aviso of rows) {
+    const fixado = await avisoAindaFixado(tenant, aviso.created_at || "", aviso.fixado, agora) ? 1 : 0;
+    avisos.push({ id: aviso.id, titulo: aviso.titulo, texto: aviso.texto, data: aviso.data, fixado });
+  }
+  avisos.sort((a, b) => {
+    if (b.fixado !== a.fixado) return b.fixado - a.fixado;
+    if (a.data === b.data) return b.id - a.id;
+    return a.data < b.data ? 1 : -1;
+  });
+  return c.json({ avisos });
 });
 
 publicRoutes.get("/api/public/categorias", async (c) => {
@@ -150,7 +163,7 @@ publicRoutes.post("/api/public/chamados", async (c) => {
     descricao: body.descricao ?? "",
     origem: "publico",
   });
-  if (!result.ok) return c.json({ error: result.error }, 400);
+  if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
   return c.json({ ok: true, identifier: result.identifier, chamadoId: result.chamadoId }, 201);
 });
 

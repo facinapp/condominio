@@ -9,6 +9,7 @@ import { get, query, run } from "../db.ts";
 import { digitsOnly, isValidPhoneBR } from "../../shared/format.ts";
 import { nextChamadoIdentifier } from "./identifiers.ts";
 import { findOrCreateMorador } from "./create-booking.ts";
+import { podeCriarChamado, podeNovaUnidade } from "./plg.ts";
 
 export const CATEGORIAS = ["manutencao", "limpeza", "seguranca", "barulho", "outro"] as const;
 export type Categoria = (typeof CATEGORIAS)[number];
@@ -96,6 +97,7 @@ export interface CreateChamadoInput {
 export async function createChamado(input: CreateChamadoInput): Promise<{
   ok: boolean;
   error?: string;
+  status?: number;
   chamadoId?: number;
   identifier?: string;
 }> {
@@ -111,6 +113,10 @@ export async function createChamado(input: CreateChamadoInput): Promise<{
   if (!apartamento) return { ok: false, error: "Informe o apartamento." };
   if (!isValidCategoria(categoria)) return { ok: false, error: "Escolha a categoria do chamado." };
   if (descricao.length < 5) return { ok: false, error: "Descreva o chamado com mais detalhes." };
+  const travaChamado = await podeCriarChamado(input.tenant);
+  if (!travaChamado.ok) return { ok: false, error: travaChamado.error, status: 403 };
+  const travaUnidade = await podeNovaUnidade(input.tenant, bloco, apartamento);
+  if (!travaUnidade.ok) return { ok: false, error: travaUnidade.error, status: 403 };
 
   const moradorId = await findOrCreateMorador(input.tenant, nome, telefone, bloco, apartamento);
   const identifier = await nextChamadoIdentifier();
