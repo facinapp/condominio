@@ -4,6 +4,7 @@ import { useRecurso } from "../lib/use-recurso";
 import { Esqueleto } from "./ui/esqueleto";
 import { EstadoErro } from "./ui/estado-erro";
 import { Tela } from "./ui/tela";
+import { AssinarThelinkpays, useThelinkpays } from "./assinar-thelinkpays";
 
 function barra(uso: number, teto: number | null, ilimitado: boolean): number {
   if (ilimitado || !teto) return 100;
@@ -38,6 +39,7 @@ function Medidor(props: {
 }
 
 export function PlanoView() {
+  const tlp = useThelinkpays();
   const recurso = useRecurso(() => api<PlanoEstado>("GET", "/api/owner/plano"), []);
   const [erro, setErro] = useState("");
   const [ok, setOk] = useState("");
@@ -77,7 +79,9 @@ export function PlanoView() {
               </span>
             </div>
             <p class="meta">
-              {plano.plano === "pago"
+              {tlp?.ligado
+                ? (plano.plano === "pago" ? "Assinatura ativa no thelinkpays." : "O plano pago é assinado no thelinkpays.")
+                : plano.plano === "pago"
                 ? `Ativado manualmente${plano.ativadoEmRotulo ? ` em ${plano.ativadoEmRotulo}` : ""}. Sem cobrança automática.`
                 : "Ativação manual, quando o facin confirmar. Sem cobrança por aqui."}
             </p>
@@ -134,6 +138,8 @@ export function PlanoView() {
             </div>
           ))}
 
+<AssinarThelinkpays estado={tlp} />
+          {!tlp?.ligado && (<>
           <h2 class="secao">Proposta de valor</h2>
           <div class="card">
             <p class="titulo-item">{plano.proposta.aviso}</p>
@@ -164,6 +170,7 @@ export function PlanoView() {
               Registrar pessoa extra
             </button>
           </div>
+          </>)}
         </div>
       )}
     </Tela>

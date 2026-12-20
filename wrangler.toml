@@ -12,6 +12,9 @@ database_id = "18fa6886-6615-48b7-853a-f46a3cd596f3"
 # FACIN_PIX_CHAVE, FACIN_WHATSAPP, FACIN_OWNER_PIN e FACIN_JWT_SECRET
 # não estiverem definidos.
 [vars]
+# Plano pago vendido no thelinkpays. A chave (THELINKPAYS_SECRET) é segredo
+# do Worker, nunca aqui.
+THELINKPAYS_URL = "https://thelinkpays.com"
 FACIN_TENANT_ID = "default"
 FACIN_SHOP_NAME = "Condomínio Piloto"
 # O Access protege as páginas do painel. As rotas do síndico aceitam
