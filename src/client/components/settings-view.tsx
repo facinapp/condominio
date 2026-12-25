@@ -171,6 +171,8 @@ export function SettingsView() {
             </button>
           </div>
 
+          <AcessoView />
+
           <h2 class="secao">Endereço da página</h2>
           <div class="card">
             <p class="meta">Atual: /p/{tenant || "…"}</p>
@@ -185,5 +187,104 @@ export function SettingsView() {
         </div>
       )}
     </Tela>
+  );
+}
+
+/**
+ * Senha da conta e PIN do condomínio. A senha: cada pessoa troca a sua,
+ * com a atual. O PIN: o síndico cria (com a senha da conta) ou troca (com o
+ * PIN atual); PIN novo tem de 6 a 8 dígitos.
+ */
+function AcessoView() {
+  const [temPin, setTemPin] = useState<boolean | null>(null);
+  const [senhaAtual, setSenhaAtual] = useState("");
+  const [senhaNova, setSenhaNova] = useState("");
+  const [pinAtual, setPinAtual] = useState("");
+  const [pinNovo, setPinNovo] = useState("");
+  const [senhaConta, setSenhaConta] = useState("");
+  const [erro, setErro] = useState("");
+  const [ok, setOk] = useState("");
+
+  useEffect(() => {
+    api<{ hasPin: boolean }>("GET", "/api/owner/status")
+      .then((s) => setTemPin(Boolean(s.hasPin)))
+      .catch(() => setTemPin(null));
+  }, []);
+
+  const soDigitos = (v: string) => v.replace(/\D/g, "").slice(0, 8);
+
+  async function trocarSenha() {
+    setErro("");
+    setOk("");
+    try {
+      const r = await api<{ token: string }>("POST", "/api/auth/senha", { senha_atual: senhaAtual, senha_nova: senhaNova });
+      if (r.token) setToken(r.token);
+      setSenhaAtual("");
+      setSenhaNova("");
+      setOk("Senha trocada. Quem estava com a sua senha em outro aparelho saiu.");
+    } catch (e) {
+      setErro(mensagemDeErro(e));
+    }
+  }
+
+  async function salvarPin() {
+    setErro("");
+    setOk("");
+    try {
+      if (temPin) {
+        const r = await api<{ token: string }>("POST", "/api/owner/pin", { pin_atual: pinAtual, pin_novo: pinNovo });
+        if (r.token) setToken(r.token);
+        setOk("PIN trocado. Todos os aparelhos precisam entrar de novo.");
+      } else {
+        await api("POST", "/api/owner/setup", { pin: pinNovo, senha: senhaConta });
+        setTemPin(true);
+        setOk("PIN criado.");
+      }
+      setPinAtual("");
+      setPinNovo("");
+      setSenhaConta("");
+    } catch (e) {
+      setErro(mensagemDeErro(e));
+    }
+  }
+
+  return (
+    <>
+      <h2 class="secao">Acesso</h2>
+      <div class="card">
+        <p class="titulo-item">Minha senha</p>
+        <Campo id="senha-atual" rotulo="Senha atual">
+          <input id="senha-atual" class="field" type="password" autoComplete="current-password" value={senhaAtual} onInput={(e) => setSenhaAtual((e.target as HTMLInputElement).value)} />
+        </Campo>
+        <Campo id="senha-nova" rotulo="Senha nova (6 ou mais caracteres)">
+          <input id="senha-nova" class="field" type="password" autoComplete="new-password" value={senhaNova} onInput={(e) => setSenhaNova((e.target as HTMLInputElement).value)} />
+        </Campo>
+        <button type="button" class="btn-secondary" style={{ marginTop: 12 }} disabled={senhaNova.length < 6} onClick={trocarSenha}>
+          Trocar senha
+        </button>
+
+        <p class="titulo-item" style={{ marginTop: 24 }}>PIN do condomínio</p>
+        <p class="meta">
+          {temPin ? "O PIN abre o painel inteiro. Para trocar, informe o atual." : "Sem PIN, o painel abre só pela conta. O PIN tem de 6 a 8 dígitos."}
+        </p>
+        {temPin ? (
+          <Campo id="pin-atual" rotulo="PIN atual">
+            <input id="pin-atual" class="field" type="password" inputMode="numeric" value={pinAtual} onInput={(e) => setPinAtual(soDigitos((e.target as HTMLInputElement).value))} />
+          </Campo>
+        ) : (
+          <Campo id="senha-conta" rotulo="Senha da sua conta">
+            <input id="senha-conta" class="field" type="password" autoComplete="current-password" value={senhaConta} onInput={(e) => setSenhaConta((e.target as HTMLInputElement).value)} />
+          </Campo>
+        )}
+        <Campo id="pin-novo" rotulo="PIN novo (6 a 8 dígitos)">
+          <input id="pin-novo" class="field" type="password" inputMode="numeric" value={pinNovo} onInput={(e) => setPinNovo(soDigitos((e.target as HTMLInputElement).value))} />
+        </Campo>
+        <button type="button" class="btn-secondary" style={{ marginTop: 12 }} disabled={pinNovo.length < 6 || temPin === null} onClick={salvarPin}>
+          {temPin ? "Trocar PIN" : "Criar PIN"}
+        </button>
+        {erro && <p class="aviso-erro">{erro}</p>}
+        {ok && <p class="aviso-ok">{ok}</p>}
+      </div>
+    </>
   );
 }
