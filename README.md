@@ -47,9 +47,19 @@ O que o app garante hoje (testes em `src/server/seguranca.test.ts`):
   PIN da própria conta.
 - Login com Google confere o `id_token` no Google. Sem `GOOGLE_CLIENT_ID`,
   as rotas do Google respondem 503.
-- Limite de tentativas (tabela `tentativas_login`): 5 erros por PIN ou
-  e-mail, 20 por IP em 15 min; cadastro no máximo 5 por IP por hora. PIN e
-  senha em PBKDF2.
+- Limite de tentativas (tabela `tentativas_login`, contado antes de
+  conferir, então pedidos em paralelo não furam): 5 por PIN ou e-mail, 20
+  por IP em 15 min; cadastro no máximo 5 por IP por hora; reserva e chamado
+  públicos 10 por hora por IP e condomínio. Cada bloqueio seguido dobra.
+  PIN e senha em PBKDF2.
+- Equipe com papel: porteiro e zelador só veem reservas, chamados, avisos e
+  áreas; subsíndico e administradora não mexem em Ajustes (Pix), endereço,
+  equipe, PIN nem plano. O síndico remove alguém com
+  `DELETE /api/owner/equipe/:id` e o acesso cai na hora.
+- Troca de senha (`POST /api/auth/senha`) e de PIN (`POST /api/owner/pin`)
+  pedem a atual e derrubam todos os tokens do condomínio.
+- Google só entra pela conta ligada àquele Google; e-mail com conta de
+  senha não é ligado ao Google (409).
 - O plano pago vem só do thelinkpays ou do suporte (`/api/suporte/plano`,
   header `x-facin-suporte` com o segredo `FACIN_SUPORTE_TOKEN`).
   `POST /api/owner/plano` responde 403.
@@ -60,7 +70,10 @@ O que o app garante hoje (testes em `src/server/seguranca.test.ts`):
 - Pix por condomínio (Ajustes). `FACIN_PIX_*` e `FACIN_SHOP_NAME` do Worker
   valem só para o piloto `default`.
 - `RSV-N` e `CHM-N` saem de um contador atômico único no D1.
-- O endereço (`/p/<slug>`) troca uma vez só, antes do plano pago.
+- O endereço (`/p/<slug>`) troca uma vez só, antes do plano pago (com o
+  thelinkpays ligado, conferido lá na hora), e nunca para um endereço que
+  já tem dono ou dados, nem para o endereço antigo de outro condomínio:
+  409, nada é apagado. Página pública de condomínio que não existe é 404.
 
 Migração a aplicar no D1 que já existe, ANTES do merge (cada merge publica):
 
@@ -69,4 +82,5 @@ npx wrangler d1 migrations apply db-condominio --remote
 ```
 
 Ela aplica `migrations/0002_seguranca.sql` (Pix por condomínio,
-`slug_trocado_em` e `tentativas_login`).
+`slug_trocado_em`, `tentativas_login`, `slugs_antigos` e a linha em
+`tenants` de cada condomínio antigo que só tinha `owner_auth`).
