@@ -16,7 +16,7 @@ npm run build
 
 ## Deploy
 
-O orquestrador cria o D1 `db-condominio`, preenche `database_id` e `CF_ACCESS_AUD` no `wrangler.toml`, e faz o deploy do Worker `facin-condominio`.
+O orquestrador cria o D1 `db-condominio`, preenche `database_id` no `wrangler.toml` e faz o deploy do Worker `facin-condominio`.
 
 Staging previsto: `https://facin-condominio.facin.workers.dev`.
 
@@ -31,5 +31,42 @@ confere o plano e libera o pago.
 - `THELINKPAYS_SECRET` (chave `tlp_sk_…`) é segredo do Worker: no painel da
   Cloudflare, em Settings › Variables and secrets, tipo Secret. A chave sai do
   Studio do thelinkpays, em Apps, e aparece uma vez só.
-- Sem a chave, o app segue como antes (ativação manual pelo suporte).
+- Sem a chave, vale a ativação manual pelo suporte (`/api/suporte/plano`).
 - Publicação: cada merge no branch principal publica pelo Workers Builds.
+
+## Segurança
+
+O que o app garante hoje (testes em `src/server/seguranca.test.ts`):
+
+- Rotas do síndico só aceitam o token assinado com o segredo do próprio
+  condomínio (`owner_auth.jwt_secret`). Sem token, 401, mesmo sem PIN. Não
+  há Cloudflare Access, PIN global (`FACIN_OWNER_PIN`) nem segredo global
+  (`FACIN_JWT_SECRET`).
+- `/api/owner/setup` sem token só cria o primeiro PIN do piloto `default`
+  numa instalação nova; para outro condomínio, 404. O síndico logado cria o
+  PIN da própria conta.
+- Login com Google confere o `id_token` no Google. Sem `GOOGLE_CLIENT_ID`,
+  as rotas do Google respondem 503.
+- Limite de tentativas (tabela `tentativas_login`): 5 erros por PIN ou
+  e-mail, 20 por IP em 15 min; cadastro no máximo 5 por IP por hora. PIN e
+  senha em PBKDF2.
+- O plano pago vem só do thelinkpays ou do suporte (`/api/suporte/plano`,
+  header `x-facin-suporte` com o segredo `FACIN_SUPORTE_TOKEN`).
+  `POST /api/owner/plano` responde 403.
+- Toda consulta filtra pelo condomínio, inclusive nos JOINs, e id vindo do
+  corpo (morador, área, reserva) é conferido no condomínio do pedido.
+- A página pública não devolve nome, telefone, unidade nem observações de
+  morador, e o telefone de um morador já cadastrado não altera o cadastro.
+- Pix por condomínio (Ajustes). `FACIN_PIX_*` e `FACIN_SHOP_NAME` do Worker
+  valem só para o piloto `default`.
+- `RSV-N` e `CHM-N` saem de um contador atômico único no D1.
+- O endereço (`/p/<slug>`) troca uma vez só, antes do plano pago.
+
+Migração a aplicar no D1 que já existe, ANTES do merge (cada merge publica):
+
+```
+npx wrangler d1 migrations apply db-condominio --remote
+```
+
+Ela aplica `migrations/0002_seguranca.sql` (Pix por condomínio,
+`slug_trocado_em` e `tentativas_login`).
