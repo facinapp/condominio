@@ -8,20 +8,20 @@ binding = "DB"
 database_name = "db-condominio"
 database_id = "18fa6886-6615-48b7-853a-f46a3cd596f3"
 
-# Staging (workers.dev). Pix e WhatsApp ficam de fora enquanto
-# FACIN_PIX_CHAVE, FACIN_WHATSAPP, FACIN_OWNER_PIN e FACIN_JWT_SECRET
-# não estiverem definidos.
+# Staging (workers.dev). FACIN_PIX_* e FACIN_SHOP_NAME só valem para o
+# condomínio piloto `default`; cada condomínio cadastra o próprio Pix em
+# Ajustes. Não existe mais PIN nem segredo global (FACIN_OWNER_PIN /
+# FACIN_JWT_SECRET) nem Cloudflare Access: o painel exige o token do
+# síndico do próprio condomínio.
+# Segredos (wrangler secret put): THELINKPAYS_SECRET, GOOGLE_CLIENT_ID
+# (opcional, liga o login com Google) e FACIN_SUPORTE_TOKEN (opcional, liga
+# a ativação manual do plano pelo suporte).
 [vars]
 # Plano pago vendido no thelinkpays. A chave (THELINKPAYS_SECRET) é segredo
 # do Worker, nunca aqui.
 THELINKPAYS_URL = "https://thelinkpays.com"
 FACIN_TENANT_ID = "default"
 FACIN_SHOP_NAME = "Condomínio Piloto"
-# O Access protege as páginas do painel. As rotas do síndico aceitam
-# o JWT do Access ou o token da conta/PIN. Sem credencial, 401.
-# Não alterar CF_ACCESS_AUD: ele identifica a aplicação deste produto.
-CF_ACCESS_TEAM_DOMAIN = "facin.cloudflareaccess.com"
-CF_ACCESS_AUD = "e453fc270f016225607833e1267c77d32720c9bef93e51d06292899537427de9"
 
 # Serve o SPA (dist/) — /p/<slug> cai no index.html via SPA fallback;
 # /api/* e /privacidade vão para o Worker primeiro.

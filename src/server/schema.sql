@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS tenants (
   tenant_id TEXT PRIMARY KEY,
   nome TEXT NOT NULL DEFAULT '',
   whatsapp TEXT NOT NULL DEFAULT '',
+  -- Troca de endereço: uma vez só, antes do plano pago.
+  slug_trocado_em TEXT NOT NULL DEFAULT '',
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS tenant_contas (
@@ -30,6 +32,8 @@ CREATE TABLE IF NOT EXISTS tenant_contas (
   senha_hash TEXT NOT NULL DEFAULT '',
   google_sub TEXT DEFAULT '',
   papel TEXT NOT NULL DEFAULT 'sindico',
+  -- Sessão da conta: trocar a senha sobe o número e derruba só os tokens dela.
+  sessao INTEGER NOT NULL DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_tenant_contas_tenant ON tenant_contas(tenant_id);
@@ -50,6 +54,10 @@ CREATE TABLE IF NOT EXISTS configuracoes (
   intervalo_min INTEGER NOT NULL DEFAULT 60,
   horarios TEXT NOT NULL DEFAULT '{}',
   lembrete_janelas TEXT NOT NULL DEFAULT '[1440,120]',
+  -- Pix do próprio condomínio (sem chave, a reserva não mostra Pix).
+  pix_chave TEXT NOT NULL DEFAULT '',
+  pix_nome TEXT NOT NULL DEFAULT '',
+  pix_cidade TEXT NOT NULL DEFAULT '',
   updated_at TEXT DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_configuracoes_tenant ON configuracoes(tenant_id);
@@ -206,4 +214,18 @@ CREATE TABLE IF NOT EXISTS uso_chamado_contado (
   chamado_id INTEGER NOT NULL,
   mes TEXT NOT NULL,
   PRIMARY KEY (tenant_id, chamado_id)
+);
+-- Limite de tentativas de login e cadastro (core/limite.ts).
+CREATE TABLE IF NOT EXISTS tentativas_login (
+  chave TEXT PRIMARY KEY,
+  tentativas INTEGER NOT NULL DEFAULT 0,
+  janela_inicio INTEGER NOT NULL DEFAULT 0,
+  bloqueado_ate INTEGER NOT NULL DEFAULT 0
+);
+-- Endereços antigos de quem já trocou (POST /api/auth/slug). Ficam
+-- reservados: ninguém cadastra o endereço velho de outro condomínio.
+CREATE TABLE IF NOT EXISTS slugs_antigos (
+  slug TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  trocado_em TEXT DEFAULT (datetime('now'))
 );

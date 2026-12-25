@@ -17,7 +17,7 @@ function nextWorkday(): string {
 async function setup(envExtra: Record<string, unknown> = {}, opts: { session?: boolean } = {}) {
   const { db } = makeTestDb();
   const app = createApp();
-  const env = { DB: db as never, ...envExtra };
+  const env = { DB: db as never, FACIN_SUPORTE_TOKEN: "suporte-dos-testes", ...envExtra };
   const call = async (path: string, init?: RequestInit, headers?: Record<string, string>) => {
     const res = await app.request(path, { ...init, headers: { "content-type": "application/json", ...(headers ?? {}) } }, env);
     const body = await res.json().catch(() => ({}));
@@ -25,11 +25,12 @@ async function setup(envExtra: Record<string, unknown> = {}, opts: { session?: b
   };
   let token = "";
   if (opts.session !== false) {
-    const criado = await call("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+    // O PIN do piloto sai pelo suporte (sem o segredo, o setup é 404).
+    const criado = await call("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "135790" }) }, { "x-facin-suporte": "suporte-dos-testes" });
     if (criado.res.status !== 200) {
       throw new Error(`PIN de teste não foi criado: ${criado.res.status} ${JSON.stringify(criado.body)}`);
     }
-    const login = await call("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+    const login = await call("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "135790" }) });
     if (login.res.status !== 200 || !login.body.token) {
       throw new Error(`login de teste falhou: ${login.res.status}`);
     }
@@ -208,10 +209,12 @@ test("API: filtro por tenant_id isola os dados", async () => {
   await req("/api/public/reservas", { method: "POST", body: RESERVA() });
   const mine = await req("/api/owner/chamados");
   assert.equal(mine.body.chamados.length, 1);
-  await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "2468" }) }, { "x-facin-tenant": "outro-condo" });
-  const outroLogin = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "2468" }) }, { "x-facin-tenant": "outro-condo" });
-  assert.equal(outroLogin.res.status, 200);
-  const outro = { "x-facin-tenant": "outro-condo", authorization: `Bearer ${outroLogin.body.token}` };
+  const outroCad = await req("/api/auth/cadastro", {
+    method: "POST",
+    body: JSON.stringify({ email: "sindico@outro.com", senha: "senha12", nome_condominio: "Outro Condo" }),
+  });
+  assert.equal(outroCad.res.status, 201);
+  const outro = { "x-facin-tenant": outroCad.body.tenant, authorization: `Bearer ${outroCad.body.token}` };
   const other = await req("/api/owner/chamados", undefined, outro);
   assert.equal(other.res.status, 200);
   assert.equal(other.body.chamados.length, 0);
@@ -255,13 +258,15 @@ test("API: PIN setup, login e bloqueio após criar", async () => {
   const { req } = await setup({}, { session: false });
   const status0 = await req("/api/owner/status");
   assert.equal(status0.body.hasPin, false);
-  const setupPin = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1234" }) });
+  const semSuporte = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "123456" }) });
+  assert.equal(semSuporte.res.status, 404);
+  const setupPin = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "123456" }) }, { "x-facin-suporte": "suporte-dos-testes" });
   assert.equal(setupPin.res.status, 200);
-  const again = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "5678" }) });
+  const again = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "567890" }) }, { "x-facin-suporte": "suporte-dos-testes" });
   assert.equal(again.res.status, 409);
   const bad = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "0000" }) });
   assert.equal(bad.res.status, 401);
-  const ok = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1234" }) });
+  const ok = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "123456" }) });
   assert.equal(ok.res.status, 200);
   assert.ok(ok.body.token);
   const blocked = await req("/api/owner/chamados");
@@ -350,18 +355,22 @@ test("API: troca de slug atualiza tenant e mantém isolamento", async () => {
   });
   assert.equal(chamados.res.status, 200);
   assert.equal(chamados.body.chamados.length, 1);
-  await req("/api/owner/setup", {
-    method: "POST", body: JSON.stringify({ pin: "9753" }),
-  }, { "x-facin-tenant": oldTenant });
-  const antigo = await req("/api/owner/login", {
-    method: "POST", body: JSON.stringify({ pin: "9753" }),
-  }, { "x-facin-tenant": oldTenant });
+  // O endereço antigo não abre mais nada, nem com o token antigo.
   const old = await req("/api/owner/chamados", undefined, {
     "x-facin-tenant": oldTenant,
-    authorization: `Bearer ${antigo.body.token}`,
+    authorization: `Bearer ${cad.body.token}`,
   });
-  assert.equal(old.res.status, 200);
-  assert.equal(old.body.chamados.length, 0);
+  assert.equal(old.res.status, 401);
+  const setupAntigo = await req("/api/owner/setup", {
+    method: "POST", body: JSON.stringify({ pin: "975310" }),
+  }, { "x-facin-tenant": oldTenant, "x-facin-suporte": "suporte-dos-testes" });
+  assert.equal(setupAntigo.res.status, 404);
+  // Uma troca só.
+  const deNovoSlug = await req("/api/auth/slug", {
+    method: "POST",
+    body: JSON.stringify({ slug: "torre-sul-outra" }),
+  }, { "x-facin-tenant": "torre-sul-novo", authorization: `Bearer ${slug.body.token}` });
+  assert.equal(deNovoSlug.res.status, 403);
 });
 
 test("API: opt-out do morador impede fila de WhatsApp", async () => {
@@ -412,7 +421,7 @@ test("guarda: sem credencial, rotas do síndico respondem 401", async () => {
   assert.equal(pub.res.status, 200);
 });
 
-test("guarda: AUD placeholder não abre as rotas do síndico", async () => {
+test("guarda: variáveis antigas do Access não abrem as rotas do síndico", async () => {
   const { req } = await setup({
     CF_ACCESS_TEAM_DOMAIN: "facin.cloudflareaccess.com",
     CF_ACCESS_AUD: "PREENCHER_APOS_ACCESS",
@@ -421,11 +430,8 @@ test("guarda: AUD placeholder não abre as rotas do síndico", async () => {
   assert.equal((await req("/api/public/areas")).res.status, 200);
 });
 
-test("guarda: Access ligado aceita conta ou PIN e recusa o resto", async () => {
-  const { req } = await setup({
-    CF_ACCESS_TEAM_DOMAIN: "facin.cloudflareaccess.com",
-    CF_ACCESS_AUD: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
-  }, { session: false });
+test("guarda: aceita só o token do próprio condomínio", async () => {
+  const { req } = await setup({}, { session: false });
   assert.equal((await req("/api/owner/resumo")).res.status, 401);
   assert.equal((await req("/api/owner/caixa")).res.status, 401);
 
@@ -454,11 +460,17 @@ test("guarda: Access ligado aceita conta ou PIN e recusa o resto", async () => {
   });
   assert.ok(cruzado.res.status === 401 || cruzado.res.status === 403);
 
-  const pinSetup = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
-  assert.equal(pinSetup.res.status, 200);
-  const pin = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+  // Sem o segredo do suporte, o setup sem token não cria PIN do piloto.
+  const pinSetup = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "135790" }) });
+  assert.equal(pinSetup.res.status, 404);
+  // O síndico logado cria o PIN do próprio condomínio, uma vez, com a senha da conta.
+  const pinConta = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "135790", senha: "senha12" }) }, {
+    authorization: `Bearer ${conta.body.token}`, "x-facin-tenant": conta.body.tenant,
+  });
+  assert.equal(pinConta.res.status, 200);
+  const pin = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "135790" }) }, { "x-facin-tenant": conta.body.tenant });
   assert.equal(pin.res.status, 200);
-  const comPin = await req("/api/owner/chamados", undefined, { authorization: `Bearer ${pin.body.token}` });
+  const comPin = await req("/api/owner/chamados", undefined, { authorization: `Bearer ${pin.body.token}`, "x-facin-tenant": conta.body.tenant });
   assert.equal(comPin.res.status, 200);
 
   const pub = await req("/api/public/areas");

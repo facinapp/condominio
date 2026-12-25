@@ -1,11 +1,44 @@
 /**
  * Rotas públicas — avisos, áreas, reservas e chamados, sem login.
  * O tenant vem de `?tenant=` (vitrine /p/<slug>) ou do host.
+ *
+ * Nada aqui devolve dado de morador (nome, telefone, unidade, observações)
+ * nem a lista de moradores: a resposta da reserva traz só área, data, hora,
+ * status e taxa. O telefone de quem já é morador não altera o cadastro dele.
+ *
+ * Condomínio que não existe (sem linha em `tenants`, fora o piloto
+ * `default`) responde 404 antes de qualquer coisa: não cria linha de plano
+ * nem morador. Reserva e chamado têm limite por IP e condomínio
+ * (LIMITE_PUBLICO, 30 por hora), contado depois de validar e antes de gravar.
+ * Unidade nova pela página pública só entra abaixo do teto do plano.
+ * Não existe consulta, cancelamento nem remarcação pública por código ou
+ * telefone.
  */
 import { Hono } from "hono";
 import { get, query } from "../db.ts";
-import { tenantId } from "../lib/tenancy.ts";
-import { getSettings, horarioDoDia } from "../lib/settings.ts";
+import { tenantId, DEFAULT_TENANT } from "../lib/tenancy.ts";
+import { LIMITE_PUBLICO, ipDoPedido, tentar, mensagemBloqueio } from "../core/limite.ts";
+
+/** Só condomínio cadastrado (ou o piloto) tem página pública. */
+async function condominioExiste(tenant: string): Promise<boolean> {
+  if (tenant === DEFAULT_TENANT) return true;
+  const row = await get<{ tenant_id: string }>("SELECT tenant_id FROM tenants WHERE tenant_id = ?", [tenant]).catch(() => null);
+  return row !== null;
+}
+
+const NAO_ENCONTRADO = { error: "Condomínio não encontrado." };
+
+/**
+ * Limite das criações públicas (reserva e chamado), por condomínio e IP:
+ * LIMITE_PUBLICO (30 por hora, sem dobrar). Contado só depois de o pedido
+ * passar na validação, então erro de formulário e JSON quebrado não gastam
+ * a vez de quem divide o Wi-Fi do prédio. Não há teto do condomínio inteiro
+ * (um estranho trancaria a página para todos os moradores).
+ */
+function limitePublico(c: { req?: { header?: (name: string) => string | undefined } }, tenant: string): Promise<number> {
+  return tentar([[`pub:${tenant}:${ipDoPedido(c)}`, LIMITE_PUBLICO]]);
+}
+import { getSettings, horarioDoDia, nomeDaLoja, pixDaLoja } from "../lib/settings.ts";
 import { createReserva } from "../lib/create-booking.ts";
 import { getReservaByIdentifier, hasConflict } from "../lib/bookings.ts";
 import { createChamado, CATEGORIAS, CATEGORIA_LABELS } from "../lib/chamados.ts";
@@ -19,16 +52,18 @@ export const publicRoutes = new Hono();
 publicRoutes.get("/api/public/loja", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
   const settings = await getSettings(tenant);
-  const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio Piloto";
+  const env = c.env as Record<string, unknown> | undefined;
+  const shopName = await nomeDaLoja(tenant, settings, env);
   return c.json({
     tenant,
-    nome: settings.nome || shopName,
+    nome: shopName,
     whatsapp: settings.whatsapp,
     endereco: settings.endereco,
     horarios: settings.horarios,
     pix: {
-      configurado: Boolean(c.env?.FACIN_PIX_CHAVE && c.env?.FACIN_PIX_NOME && c.env?.FACIN_PIX_CIDADE),
+      configurado: pixDaLoja(settings, tenant, env, shopName) !== null,
     },
     marca: await mostrarMarca(tenant),
   });
@@ -37,6 +72,7 @@ publicRoutes.get("/api/public/loja", async (c) => {
 publicRoutes.get("/api/public/areas", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
   const rows = await query(
     "SELECT id, name, description, taxa, duration_min FROM areas_comuns WHERE tenant_id = ? AND ativo = 1 ORDER BY name",
     [tenant],
@@ -47,6 +83,7 @@ publicRoutes.get("/api/public/areas", async (c) => {
 publicRoutes.get("/api/public/avisos", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
   const rows = await query<{ id: number; titulo: string; texto: string; data: string; fixado: number; created_at?: string }>(
     `SELECT id, titulo, texto, data, fixado, created_at FROM avisos
      WHERE tenant_id = ? ORDER BY fixado DESC, data DESC, id DESC`,
@@ -75,6 +112,7 @@ publicRoutes.get("/api/public/categorias", async (c) => {
 publicRoutes.get("/api/public/disponibilidade", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
   const areaId = Number(c.req.query("area_id") ?? 0);
   const data = c.req.query("data") ?? "";
   if (!Number.isInteger(areaId) || areaId <= 0) return c.json({ error: "Escolha a área comum." }, 400);
@@ -109,6 +147,7 @@ publicRoutes.get("/api/public/disponibilidade", async (c) => {
 publicRoutes.post("/api/public/reservas", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
   const body = await c.req.json().catch(() => null) as {
     nome?: string; telefone?: string; bloco?: string; apartamento?: string;
     area_id?: number; data?: string; hora?: string; observacoes?: string;
@@ -126,12 +165,16 @@ publicRoutes.post("/api/public/reservas", async (c) => {
       hora: String(body.hora ?? ""),
       observacoes: body.observacoes ?? "",
       origem: "publico",
+      limite: () => limitePublico(c, tenant),
     },
     (c.env ?? {}) as Record<string, unknown>,
   );
-  if (!result.ok) return c.json({ error: result.error }, result.error?.includes("já está reservado") ? 409 : 400);
+  if (!result.ok) {
+    if (result.status === 429) return c.json({ error: mensagemBloqueio(result.espera ?? 60) }, 429);
+    return c.json({ error: result.error }, result.status ?? 400);
+  }
   const settings = await getSettings(tenant);
-  const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio Piloto";
+  const shopName = await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined);
   const apt = await carregarReservaFila(tenant, result.reservaId!);
   if (apt) await gerarFilaReserva(tenant, shopName, apt, settings.lembrete_janelas);
   const reserva = await getReservaByIdentifier(tenant, result.identifier!);
@@ -141,13 +184,26 @@ publicRoutes.post("/api/public/reservas", async (c) => {
     taxa: result.taxa,
     taxa_status: result.taxaStatus,
     pix_payload: result.pixPayload ?? "",
-    reserva,
+    // Só o que o morador precisa ver da própria reserva: nada de nome,
+    // telefone, unidade ou observações.
+    reserva: reserva ? {
+      id: reserva.id,
+      identifier: reserva.identifier,
+      area_name: reserva.area_name,
+      scheduled_date: reserva.scheduled_date,
+      start_time: reserva.start_time,
+      end_time: reserva.end_time,
+      status: reserva.status,
+      taxa: reserva.taxa,
+      taxa_status: reserva.taxa_status,
+    } : null,
   }, 201);
 });
 
 publicRoutes.post("/api/public/chamados", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
   const body = await c.req.json().catch(() => null) as {
     nome?: string; telefone?: string; bloco?: string; apartamento?: string;
     categoria?: string; descricao?: string;
@@ -162,8 +218,12 @@ publicRoutes.post("/api/public/chamados", async (c) => {
     categoria: body.categoria ?? "",
     descricao: body.descricao ?? "",
     origem: "publico",
+    limite: () => limitePublico(c, tenant),
   });
-  if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
+  if (!result.ok) {
+    if (result.status === 429) return c.json({ error: mensagemBloqueio(result.espera ?? 60) }, 429);
+    return c.json({ error: result.error }, (result.status ?? 400) as 400);
+  }
   return c.json({ ok: true, identifier: result.identifier, chamadoId: result.chamadoId }, 201);
 });
 
@@ -172,10 +232,10 @@ publicRoutes.get("/api/public/auth-config", async (c) => {
   const settings = await getSettings(tenant);
   return c.json({
     tenant,
-    google: true,
+    google: Boolean((c.env as Record<string, unknown> | undefined)?.GOOGLE_CLIENT_ID),
     emailSenha: true,
     pin: true,
-    shopName: settings.nome || (c.env?.FACIN_SHOP_NAME as string) || "Condomínio Piloto",
+    shopName: await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined),
   });
 });
 

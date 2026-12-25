@@ -1,5 +1,4 @@
-import { useState } from "preact/hooks";
-import { api, mensagemDeErro, type PlanoEstado } from "../api";
+import { api, type PlanoEstado } from "../api";
 import { useRecurso } from "../lib/use-recurso";
 import { Esqueleto } from "./ui/esqueleto";
 import { EstadoErro } from "./ui/estado-erro";
@@ -41,25 +40,6 @@ function Medidor(props: {
 export function PlanoView() {
   const tlp = useThelinkpays();
   const recurso = useRecurso(() => api<PlanoEstado>("GET", "/api/owner/plano"), []);
-  const [erro, setErro] = useState("");
-  const [ok, setOk] = useState("");
-  const [salvando, setSalvando] = useState("");
-
-  async function registrar(acao: string, frase: string) {
-    setErro("");
-    setOk("");
-    setSalvando(acao);
-    try {
-      await api("POST", "/api/owner/plano", { acao });
-      setOk(frase);
-      recurso.recarregar();
-    } catch (e) {
-      setErro(mensagemDeErro(e));
-    } finally {
-      setSalvando("");
-    }
-  }
-
   const plano = recurso.data;
 
   return (
@@ -82,8 +62,8 @@ export function PlanoView() {
               {tlp?.ligado
                 ? (plano.plano === "pago" ? "Assinatura ativa no thelinkpays." : "O plano pago é assinado no thelinkpays.")
                 : plano.plano === "pago"
-                ? `Ativado manualmente${plano.ativadoEmRotulo ? ` em ${plano.ativadoEmRotulo}` : ""}. Sem cobrança automática.`
-                : "Ativação manual, quando o facin confirmar. Sem cobrança por aqui."}
+                ? `Ativado pelo suporte do facin${plano.ativadoEmRotulo ? ` em ${plano.ativadoEmRotulo}` : ""}.`
+                : "O plano pago é ativado pela assinatura no thelinkpays ou pelo suporte do facin."}
             </p>
             <p class="meta">Pessoas no painel: {plano.usuarios} de {plano.tetoUsuarios}.</p>
           </div>
@@ -149,26 +129,8 @@ export function PlanoView() {
             <p class="meta">Pessoa a mais no painel: {plano.proposta.usuarioExtra}.</p>
           </div>
 
-          <h2 class="secao">Registro manual</h2>
-          <p class="meta" style={{ marginTop: 0 }}>Quem confirma o plano é o facin. Estes botões só anotam a decisão. Não há pagamento nesta tela.</p>
-          {erro && <p class="aviso-erro">{erro}</p>}
-          {ok && <p class="aviso-ok">{ok}</p>}
-          <div class="acoes">
-            {plano.plano === "gratis" ? (
-              <button type="button" class="btn-primary acao" disabled={!!salvando} onClick={() => registrar("pago", "Plano pago registrado.")}>
-                {salvando === "pago" ? "Registrando..." : "Registrar plano pago"}
-              </button>
-            ) : (
-              <button type="button" class="btn-secondary acao" disabled={!!salvando} onClick={() => registrar("gratis", "Voltou para o grátis.")}>
-                Voltar para o grátis
-              </button>
-            )}
-            <button type="button" class="btn-secondary acao" disabled={!!salvando} onClick={() => registrar("faixa_unidades", "Faixa de unidades registrada.")}>
-              Registrar 40 unidades
-            </button>
-            <button type="button" class="btn-secondary acao" disabled={!!salvando} onClick={() => registrar("usuario_extra", "Pessoa extra registrada.")}>
-              Registrar pessoa extra
-            </button>
+          <div class="card">
+            <p class="meta" style={{ margin: 0 }}>O plano pago é ativado pela assinatura no thelinkpays ou pelo suporte do facin. O painel não marca o plano sozinho.</p>
           </div>
           </>)}
         </div>

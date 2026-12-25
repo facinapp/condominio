@@ -14,6 +14,8 @@ export const MSG_CHAMADO_PAUSADO =
   "Chamado novo está pausado neste condomínio. O aviso de 72 horas terminou. Chamado que já existe, reserva, caixa e histórico seguem normais.";
 export const MSG_UNIDADE_PAUSADA =
   "Unidade nova está pausada neste condomínio. O aviso de 72 horas terminou. Unidade que já existe segue normal.";
+export const MSG_UNIDADE_PUBLICA =
+  "Esta unidade ainda não está cadastrada e o condomínio chegou ao limite de unidades. Fale com a administração para cadastrar.";
 export const MSG_AREA_PAGA =
   `No grátis o condomínio cadastra até ${PLG.tetoAreasGratis} áreas comuns. O plano pago tira esse limite.`;
 export const MSG_RECURSO_PAGO =
@@ -72,7 +74,7 @@ async function garantirPlano(tenant: string): Promise<PlanoRow> {
   );
   if (atual) return atual;
   await run(
-    "INSERT INTO tenant_plano (tenant_id, plano, origem) VALUES (?, 'gratis', 'manual')",
+    "INSERT OR IGNORE INTO tenant_plano (tenant_id, plano, origem) VALUES (?, 'gratis', 'manual')",
     [tenant],
   );
   return (await get<PlanoRow>(
@@ -239,6 +241,18 @@ export async function podeCriarChamado(tenant: string, agora: Date = new Date())
   return { ok: true };
 }
 
+/**
+ * Teto de unidades para quem cria pela página pública (anônimo): o teto do
+ * grátis mais as faixas, SEM a carência de 72 h, que é do síndico. Plano
+ * pago: sem teto (null). Quem grava confere numa instrução só
+ * (`findOrCreateMorador`), então pedidos em paralelo não passam do teto.
+ */
+export async function tetoUnidadesPublicas(tenant: string): Promise<number | null> {
+  const plano = await garantirPlano(tenant);
+  if (plano.plano === "pago") return null;
+  return tetoUnidades(plano);
+}
+
 export async function unidadeExiste(tenant: string, bloco: string, apartamento: string): Promise<boolean> {
   const alvo = chaveUnidade(bloco, apartamento);
   const rows = await query<{ bloco: string; apartamento: string }>(
@@ -339,6 +353,13 @@ export async function painelPlano(tenant: string, agora: Date = new Date()) {
   };
 }
 
+/**
+ * Ativação manual pelo suporte. Só `pago` e `gratis` mudam a origem para
+ * 'manual'; as faixas de unidades e pessoas extras não mexem na origem, para
+ * um plano pago pelo thelinkpays continuar voltando ao grátis quando a
+ * assinatura for cancelada (lib/thelinkpays.ts só rebaixa origem
+ * 'thelinkpays').
+ */
 export async function registrarPlanoManual(
   tenant: string,
   acao: string,
@@ -363,7 +384,7 @@ export async function registrarPlanoManual(
   }
   if (acao === "faixa_unidades") {
     await run(
-      `UPDATE tenant_plano SET faixas_unidades = faixas_unidades + 1, origem = 'manual', updated_at = datetime('now') WHERE tenant_id = ?`,
+      `UPDATE tenant_plano SET faixas_unidades = faixas_unidades + 1, updated_at = datetime('now') WHERE tenant_id = ?`,
       [tenant],
     );
     return { ok: true };
@@ -372,7 +393,7 @@ export async function registrarPlanoManual(
     await run(
       `UPDATE tenant_plano
        SET faixas_unidades = CASE WHEN faixas_unidades > 0 THEN faixas_unidades - 1 ELSE 0 END,
-           origem = 'manual', updated_at = datetime('now')
+           updated_at = datetime('now')
        WHERE tenant_id = ?`,
       [tenant],
     );
@@ -380,7 +401,7 @@ export async function registrarPlanoManual(
   }
   if (acao === "usuario_extra") {
     await run(
-      `UPDATE tenant_plano SET usuarios_extras = usuarios_extras + 1, origem = 'manual', updated_at = datetime('now') WHERE tenant_id = ?`,
+      `UPDATE tenant_plano SET usuarios_extras = usuarios_extras + 1, updated_at = datetime('now') WHERE tenant_id = ?`,
       [tenant],
     );
     return { ok: true };
@@ -389,7 +410,7 @@ export async function registrarPlanoManual(
     await run(
       `UPDATE tenant_plano
        SET usuarios_extras = CASE WHEN usuarios_extras > 0 THEN usuarios_extras - 1 ELSE 0 END,
-           origem = 'manual', updated_at = datetime('now')
+           updated_at = datetime('now')
        WHERE tenant_id = ?`,
       [tenant],
     );

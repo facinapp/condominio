@@ -1,11 +1,25 @@
 /**
  * Rotas do síndico — painel, PIN, chamados, avisos, reservas, moradores e caixa.
+ *
+ * O PIN (setup/login/status) é público por necessidade; o resto passa pela
+ * guarda do index.ts e exige o token do síndico do próprio condomínio.
+ * O login por PIN tem limite de tentativas por condomínio e por IP, contado
+ * antes de conferir (core/limite.ts `tentar`), então uma rajada em paralelo
+ * não passa do limite. A equipe só alcança as rotas do papel dela
+ * (lib/papeis.ts, aplicado na guarda do index.ts).
  */
 import { Hono } from "hono";
 import { get, query, run } from "../db.ts";
 import { tenantId } from "../lib/tenancy.ts";
-import { requireOwner, requireOwnerStrict, setupOwnerPin, loginOwnerPin, ownerHasPin, accessConfigured } from "../lib/auth.ts";
-import { getSettings } from "../lib/settings.ts";
+import {
+  requireOwner, requireOwnerStrict, criarPinPeloSuporte, loginOwnerPin, ownerHasPin, criarPinDaConta,
+  trocarSegredoDoToken, assinarTokenConta,
+} from "../lib/auth.ts";
+import { nivelDoPapel, PAPEIS } from "../lib/papeis.ts";
+import {
+  LIMITE_CONTA, LIMITE_IP, ipDoPedido, tentar, limparTentativas, mensagemBloqueio,
+} from "../core/limite.ts";
+import { getSettings, nomeDaLoja } from "../lib/settings.ts";
 import { createReserva } from "../lib/create-booking.ts";
 import {
   getReserva, listReservasForDate, caixaDoDia, resumoDoDia,
@@ -18,8 +32,9 @@ import {
   carregarReservaFila, gerarFilaReserva, gerarFilaChamadoResolvido, cancelarFilaReserva,
 } from "../lib/lembretes.ts";
 import { ensureSeeded } from "../seed.ts";
-import { contarChamadoResolvido, painelPlano, registrarPlanoManual, podeNovaUnidade, podeNovaArea, podeNovaPessoaPainel, relatorioPeriodo, caixaPeriodo, recursoPago, MSG_RECURSO_PAGO } from "../lib/plg.ts";
-import { hashPin } from "../lib/owner-crypto.ts";
+import { contarChamadoResolvido, painelPlano, podeNovaUnidade, podeNovaArea, podeNovaPessoaPainel, relatorioPeriodo, caixaPeriodo, recursoPago, MSG_RECURSO_PAGO } from "../lib/plg.ts";
+import { hashPin, verifyPin, isValidPinNovo, signOwnerToken } from "../core/cripto.ts";
+import { segredoConfere } from "./thelinkpays.ts";
 import { waMeLink, chamadoRetornoMessage } from "../../shared/mensagens.ts";
 
 export const ownerRoutes = new Hono();
@@ -32,35 +47,104 @@ async function guard(c: Parameters<typeof requireOwner>[0]) {
   return (await requireOwner(c)) !== null;
 }
 
+// Criar o PIN do condomínio. Logado: só o síndico, com a senha da conta
+// (um token roubado não cria um PIN para ficar com o acesso). Sem login:
+// só o suporte, com o segredo FACIN_SUPORTE_TOKEN no header
+// `x-facin-suporte` (o piloto `default` numa instalação nova, ou o
+// condomínio antigo sem PIN e sem conta). Sem o segredo, 404.
+// PIN novo: 6 a 8 dígitos.
 ownerRoutes.post("/api/owner/setup", async (c) => {
   const tenant = tenantId(c);
-  const body = await c.req.json().catch(() => null) as { pin?: string } | null;
-  const result = await setupOwnerPin(c, tenant, String(body?.pin ?? ""));
-  if (!result.ok) {
-    const status = result.error?.includes("já criado") ? 409 : 400;
-    return c.json({ error: result.error }, status);
+  const body = await c.req.json().catch(() => null) as { pin?: string; senha?: string } | null;
+  const pin = String(body?.pin ?? "");
+  const logado = await requireOwner(c as never);
+  if (logado) {
+    // Só o síndico cria o PIN: o PIN dá acesso de dono.
+    if (nivelDoPapel(logado.papel) !== "dono") {
+      return c.json({ error: "Só o síndico cria o PIN do condomínio." }, 403);
+    }
+    if (logado.contaId) {
+      const conta = await get<{ email: string; senha_hash: string }>(
+        "SELECT email, senha_hash FROM tenant_contas WHERE id = ? AND tenant_id = ?", [logado.contaId, tenant],
+      );
+      if (!conta) return c.json({ error: "Login necessário." }, 401);
+      if (!conta.senha_hash) {
+        return c.json({ error: "Crie a senha da conta antes de criar o PIN." }, 400);
+      }
+      const chaveConta = `senha:${conta.email}`;
+      const espera = await tentar([[chaveConta, LIMITE_CONTA], [`ip:${ipDoPedido(c)}`, LIMITE_IP]]);
+      if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
+      if (!(await verifyPin(String(body?.senha ?? ""), conta.senha_hash))) {
+        return c.json({ error: "Confirme com a senha da sua conta." }, 401);
+      }
+      await limparTentativas(chaveConta);
+    }
+    const result = await criarPinDaConta(tenant, pin);
+    if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
+    return c.json({ ok: true });
   }
+  const segredo = (c.env as Record<string, unknown> | undefined)?.FACIN_SUPORTE_TOKEN;
+  if (typeof segredo !== "string" || !segredo || !segredoConfere(segredo, c.req.header("x-facin-suporte") ?? "")) {
+    return c.json({ error: "Não encontrado." }, 404);
+  }
+  const result = await criarPinPeloSuporte(tenant, pin);
+  if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
   return c.json({ ok: true });
 });
 
 ownerRoutes.post("/api/owner/login", async (c) => {
   const tenant = tenantId(c);
   const body = await c.req.json().catch(() => null) as { pin?: string } | null;
+  const chaveConta = `pin:${tenant}`;
+  const espera = await tentar([[chaveConta, LIMITE_CONTA], [`ip:${ipDoPedido(c)}`, LIMITE_IP]]);
+  if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
   const result = await loginOwnerPin(c, tenant, String(body?.pin ?? ""));
   if (!result.ok) return c.json({ error: result.error }, 401);
+  await limparTentativas(chaveConta);
   return c.json({ ok: true, token: result.token, tenant });
+});
+
+/**
+ * Troca do PIN pelo síndico, com o PIN atual. O segredo do token do
+ * condomínio é trocado: todo token anterior deixa de valer (quem plantou
+ * ou descobriu o PIN antigo sai), e a resposta traz um token novo.
+ */
+ownerRoutes.post("/api/owner/pin", async (c) => {
+  const owner = await requireOwnerStrict(c as never);
+  if (!owner) return c.json({ error: "Login necessário." }, 401);
+  if (nivelDoPapel(owner.papel) !== "dono") return c.json({ error: "Só o síndico troca o PIN." }, 403);
+  const tenant = owner.tenant;
+  const body = await c.req.json().catch(() => null) as { pin_atual?: string; pin_novo?: string } | null;
+  const novo = String(body?.pin_novo ?? "");
+  if (!isValidPinNovo(novo)) return c.json({ error: "PIN inválido. Use de 6 a 8 dígitos." }, 400);
+  const row = await get<{ pin_hash: string }>("SELECT pin_hash FROM owner_auth WHERE tenant_id = ?", [tenant]);
+  if (!row?.pin_hash) return c.json({ error: "Este condomínio ainda não tem PIN. Crie o PIN primeiro." }, 400);
+  const chaveConta = `pin:${tenant}`;
+  const espera = await tentar([[chaveConta, LIMITE_CONTA], [`ip:${ipDoPedido(c)}`, LIMITE_IP]]);
+  if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
+  if (!(await verifyPin(String(body?.pin_atual ?? ""), row.pin_hash))) {
+    return c.json({ error: "PIN atual incorreto." }, 401);
+  }
+  await limparTentativas(chaveConta);
+  await run("UPDATE owner_auth SET pin_hash = ?, updated_at = datetime('now') WHERE tenant_id = ?", [await hashPin(novo), tenant]);
+  await trocarSegredoDoToken(tenant);
+  const segredo = await get<{ jwt_secret: string }>("SELECT jwt_secret FROM owner_auth WHERE tenant_id = ?", [tenant]);
+  const token = owner.contaId
+    ? await assinarTokenConta(tenant, owner.contaId)
+    : await signOwnerToken(segredo!.jwt_secret, tenant, 24 * 60 * 60);
+  return c.json({ ok: true, token });
 });
 
 ownerRoutes.get("/api/owner/status", async (c) => {
   const tenant = tenantId(c);
   const hasPin = await ownerHasPin(c, tenant);
-  return c.json({ tenant, hasPin, accessConfigured: accessConfigured(c) });
+  return c.json({ tenant, hasPin });
 });
 
 ownerRoutes.get("/api/owner/me", async (c) => {
   const owner = await requireOwnerStrict(c);
   if (!owner) return c.json({ error: "Login necessário." }, 401);
-  return c.json({ tenant: owner.tenant, email: owner.email ?? null, iss: owner.iss ?? null });
+  return c.json({ tenant: owner.tenant, iss: owner.iss ?? null, papel: owner.papel });
 });
 
 ownerRoutes.get("/api/owner/resumo", async (c) => {
@@ -69,8 +153,11 @@ ownerRoutes.get("/api/owner/resumo", async (c) => {
   const tenant = tenantId(c);
   const data = c.req.query("data") ?? todayISO();
   const resumo = await resumoDoDia(tenant, data);
+  // Porteiro e zelador veem as reservas e os chamados do dia, não o caixa.
+  const owner = await requireOwner(c);
+  if (owner && nivelDoPapel(owner.papel) === "operacao") resumo.caixa = 0;
   const settings = await getSettings(tenant);
-  return c.json({ ...resumo, shopName: settings.nome || (c.env?.FACIN_SHOP_NAME as string) || "Condomínio Piloto" });
+  return c.json({ ...resumo, shopName: await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined) });
 });
 
 ownerRoutes.get("/api/owner/caixa", async (c) => {
@@ -118,8 +205,8 @@ ownerRoutes.get("/api/owner/reservas", async (c) => {
               m.bloco as morador_bloco, m.apartamento as morador_apartamento,
               a.name as area_name
        FROM reservas r
-       LEFT JOIN moradores m ON m.id = r.morador_id
-       LEFT JOIN areas_comuns a ON a.id = r.area_id
+       LEFT JOIN moradores m ON m.id = r.morador_id AND m.tenant_id = r.tenant_id
+       LEFT JOIN areas_comuns a ON a.id = r.area_id AND a.tenant_id = r.tenant_id
        WHERE r.tenant_id = ? ORDER BY r.scheduled_date DESC, r.start_time DESC LIMIT 200`,
       [tenant],
     );
@@ -158,7 +245,7 @@ ownerRoutes.post("/api/owner/reservas", async (c) => {
     },
     (c.env ?? {}) as Record<string, unknown>,
   );
-  if (!result.ok) return c.json({ error: result.error }, result.error?.includes("já está reservado") ? 409 : 400);
+  if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
   return c.json({ ok: true, identifier: result.identifier, reservaId: result.reservaId }, 201);
 });
 
@@ -178,12 +265,23 @@ ownerRoutes.patch("/api/owner/reservas/:id/status", async (c) => {
       return c.json({ error: "Este horário já está reservado nesta área." }, 409);
     }
   }
-  await run(
-    "UPDATE reservas SET status = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?",
-    [to, id, tenant],
+  // Muda só se o status ainda é o lido (dois cliques ao mesmo tempo mudam
+  // uma vez) e, para aprovar, se o horário segue livre na mesma instrução.
+  const mudou = await run(
+    `UPDATE reservas SET status = ?, updated_at = datetime('now')
+     WHERE id = ? AND tenant_id = ? AND status = ?
+       AND (? <> 'aprovada' OR NOT EXISTS (
+         SELECT 1 FROM reservas o
+         WHERE o.tenant_id = reservas.tenant_id AND o.area_id = reservas.area_id
+           AND o.scheduled_date = reservas.scheduled_date AND o.id <> reservas.id
+           AND o.status IN ('pendente', 'aprovada')
+           AND o.start_time < reservas.end_time AND o.end_time > reservas.start_time
+       ))`,
+    [to, id, tenant, reserva.status, to],
   );
+  if (!mudou.changes) return c.json({ error: "A reserva mudou enquanto você mexia. Abra de novo." }, 409);
   const settings = await getSettings(tenant);
-  const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio Piloto";
+  const shopName = await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined);
   if (to === "aprovada") {
     const apt = await carregarReservaFila(tenant, id);
     if (apt) await gerarFilaReserva(tenant, shopName, { ...apt, status: "aprovada" }, settings.lembrete_janelas);
@@ -268,7 +366,7 @@ ownerRoutes.patch("/api/owner/chamados/:id/status", async (c) => {
   if (to === "resolvido") {
     await contarChamadoResolvido(tenant, id);
     const settings = await getSettings(tenant);
-    const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio Piloto";
+    const shopName = await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined);
     const morador = await get<{ name: string; phone: string; nao_receber_whatsapp: number }>(
       "SELECT name, phone, COALESCE(nao_receber_whatsapp, 0) as nao_receber_whatsapp FROM moradores WHERE id = ? AND tenant_id = ?",
       [chamado.morador_id, tenant],
@@ -447,14 +545,9 @@ ownerRoutes.get("/api/owner/plano", async (c) => {
   return c.json(await painelPlano(tenantId(c)));
 });
 
-ownerRoutes.post("/api/owner/plano", async (c) => {
-  if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
-  const body = await c.req.json().catch(() => null) as { acao?: string } | null;
-  const acao = String(body?.acao ?? "");
-  const result = await registrarPlanoManual(tenantId(c), acao);
-  if (!result.ok) return c.json({ error: result.error }, 400);
-  return c.json({ ok: true, ...(await painelPlano(tenantId(c))) });
-});
+// POST /api/owner/plano não existe mais: o plano pago (e as faixas de
+// unidades e pessoas extras) vem do thelinkpays ou do suporte
+// (/api/suporte/plano, routes/thelinkpays.ts). O síndico nunca se promove.
 
 ownerRoutes.get("/api/owner/relatorio", async (c) => {
   if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
@@ -494,7 +587,7 @@ ownerRoutes.post("/api/owner/chamados/:id/retorno", async (c) => {
     return c.json({ error: "Este morador pediu para não receber WhatsApp." }, 400);
   }
   const settings = await getSettings(tenant);
-  const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio";
+  const shopName = await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined);
   const categoria = CATEGORIA_LABELS[chamado.categoria as Categoria] ?? chamado.categoria;
   const mensagem = chamadoRetornoMessage({
     shopName,
@@ -535,8 +628,7 @@ ownerRoutes.post("/api/owner/equipe", async (c) => {
   const email = String(body?.email ?? "").trim().toLowerCase();
   const nome = String(body?.nome ?? "").trim();
   const senha = String(body?.senha ?? "");
-  const papeis = ["sindico", "subsindico", "zelador", "porteiro", "administradora"];
-  const papel = papeis.includes(String(body?.papel ?? "")) ? String(body?.papel) : "zelador";
+  const papel = (PAPEIS as readonly string[]).includes(String(body?.papel ?? "")) ? String(body?.papel) : "zelador";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: "E-mail inválido." }, 400);
   if (nome.length < 2) return c.json({ error: "Informe o nome." }, 400);
   if (senha.length < 6) return c.json({ error: "A senha precisa de pelo menos 6 caracteres." }, 400);
@@ -547,4 +639,21 @@ ownerRoutes.post("/api/owner/equipe", async (c) => {
     [tenant, email, nome, await hashPin(senha), papel],
   );
   return c.json({ ok: true }, 201);
+});
+
+/**
+ * Tira uma pessoa da equipe. O token dela deixa de valer no mesmo instante
+ * (a guarda relê a conta a cada pedido). Ninguém remove a própria conta,
+ * para o condomínio nunca ficar sem quem o administre.
+ */
+ownerRoutes.delete("/api/owner/equipe/:id", async (c) => {
+  const owner = await requireOwnerStrict(c as never);
+  if (!owner) return c.json({ error: "Login necessário." }, 401);
+  const tenant = owner.tenant;
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: "Pessoa não encontrada." }, 404);
+  if (owner.contaId === id) return c.json({ error: "Você não pode remover a própria conta." }, 400);
+  const res = await run("DELETE FROM tenant_contas WHERE id = ? AND tenant_id = ?", [id, tenant]);
+  if (!res.changes) return c.json({ error: "Pessoa não encontrada." }, 404);
+  return c.json({ ok: true });
 });

@@ -39,6 +39,19 @@ export function resolveTenantId(c: {
   return DEFAULT_TENANT;
 }
 
+/**
+ * O pedido trouxe um `?tenant=` ou `x-facin-tenant` que não é um endereço
+ * válido (maiúsculas, espaço, acento)? Antes ele era ignorado e o pedido
+ * caía no piloto `default`: um chamado para `?tenant=ALFA` era gravado no
+ * condomínio errado. O index.ts responde 404.
+ */
+export function tenantInformadoInvalido(c: {
+  req?: { header?: (name: string) => string | undefined; query?: (name: string) => string | undefined | null };
+}): boolean {
+  const informados = [c.req?.query?.("tenant"), c.req?.header?.("x-facin-tenant")];
+  return informados.some((v) => typeof v === "string" && v !== "" && !TENANT_RE.test(v));
+}
+
 export function tenantId(c: Parameters<typeof resolveTenantId>[0]): string {
   return resolveTenantId(c);
 }
@@ -62,6 +75,17 @@ export function slugifyTenant(nome: string): string {
   return slug;
 }
 
+/**
+ * Endereços que nenhum condomínio pode ter: o piloto e nomes que parecem
+ * do próprio facin (painel, suporte, api...), para ninguém se passar pelo
+ * serviço num link /p/<slug>.
+ */
+const SLUGS_RESERVADOS = new Set([
+  "default", "api", "admin", "administrador", "painel", "suporte", "ajuda", "facin",
+  "login", "entrar", "cadastro", "comecar", "privacidade", "termos", "p", "www",
+  "app", "static", "assets", "thelinkpays", "pagamento", "pix", "sindico",
+]);
+
 export function isValidTenantSlug(slug: string): boolean {
-  return TENANT_RE.test(slug ?? "") && slug !== "default";
+  return TENANT_RE.test(slug ?? "") && !SLUGS_RESERVADOS.has(slug);
 }

@@ -32,7 +32,7 @@ async function setup() {
   const { db, sqlite } = makeTestDb();
   bindDatabase(db);
   const app = createApp();
-  const env = { DB: db as never };
+  const env = { DB: db as never, FACIN_SUPORTE_TOKEN: "suporte-dos-testes" };
   const call = async (path: string, init?: RequestInit, headers?: Record<string, string>) => {
     const res = await app.request(path, {
       ...init,
@@ -41,8 +41,8 @@ async function setup() {
     const body = await res.json().catch(() => ({}));
     return { res, body: body as Record<string, any> };
   };
-  await call("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
-  const login = await call("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+  await call("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "135790" }) }, { "x-facin-suporte": "suporte-dos-testes" });
+  const login = await call("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "135790" }) });
   const token = login.body.token as string;
   const req = async (path: string, init?: RequestInit, headers?: Record<string, string>) => {
     const h = { authorization: `Bearer ${token}`, ...(headers ?? {}) };
@@ -242,8 +242,13 @@ test("plg: marca aparece no grátis e some no pago", async () => {
   const { req } = await setup();
   const livre = await req("/api/public/loja");
   assert.equal(livre.body.marca, true);
-  const pago = await req("/api/owner/plano", { method: "POST", body: JSON.stringify({ acao: "pago" }) });
-  assert.equal(pago.res.status, 200);
+  // O síndico não se promove: o pago vem do thelinkpays ou do suporte.
+  const sozinho = await req("/api/owner/plano", { method: "POST", body: JSON.stringify({ acao: "pago" }) });
+  assert.equal(sozinho.res.status, 403);
+  assert.equal((await req("/api/public/loja")).body.marca, true);
+  await registrarPlanoManual("default", "pago");
+  const pago = await req("/api/owner/plano");
+  assert.equal(pago.body.plano, "pago");
   assert.equal(pago.body.origem, "manual");
   assert.ok(pago.body.ativadoEm);
   const sem = await req("/api/public/loja");

@@ -9,7 +9,7 @@ import { get, query, run } from "../db.ts";
 import { digitsOnly, isValidPhoneBR } from "../../shared/format.ts";
 import { nextChamadoIdentifier } from "./identifiers.ts";
 import { findOrCreateMorador } from "./create-booking.ts";
-import { podeCriarChamado, podeNovaUnidade } from "./plg.ts";
+import { podeCriarChamado, podeNovaUnidade, tetoUnidadesPublicas, MSG_UNIDADE_PUBLICA } from "./plg.ts";
 
 export const CATEGORIAS = ["manutencao", "limpeza", "seguranca", "barulho", "outro"] as const;
 export type Categoria = (typeof CATEGORIAS)[number];
@@ -61,7 +61,7 @@ export interface ChamadoRow {
 const CHAMADO_SELECT = `
   SELECT c.*, m.name as morador_name, m.phone as morador_phone
   FROM chamados c
-  LEFT JOIN moradores m ON m.id = c.morador_id
+  LEFT JOIN moradores m ON m.id = c.morador_id AND m.tenant_id = c.tenant_id
 `;
 
 export async function getChamado(tenant: string, id: number): Promise<ChamadoRow | null> {
@@ -92,12 +92,15 @@ export interface CreateChamadoInput {
   categoria: string;
   descricao: string;
   origem?: string;
+  /** Limite da página pública, chamado depois de validar e antes de gravar (segundos de espera, 0 = segue). */
+  limite?: () => Promise<number>;
 }
 
 export async function createChamado(input: CreateChamadoInput): Promise<{
   ok: boolean;
   error?: string;
   status?: number;
+  espera?: number;
   chamadoId?: number;
   identifier?: string;
 }> {
@@ -118,7 +121,18 @@ export async function createChamado(input: CreateChamadoInput): Promise<{
   const travaUnidade = await podeNovaUnidade(input.tenant, bloco, apartamento);
   if (!travaUnidade.ok) return { ok: false, error: travaUnidade.error, status: 403 };
 
-  const moradorId = await findOrCreateMorador(input.tenant, nome, telefone, bloco, apartamento);
+  if (input.limite) {
+    const espera = await input.limite();
+    if (espera > 0) return { ok: false, status: 429, espera };
+  }
+  // Pela página pública, unidade nova só entra abaixo do teto, conferido no
+  // próprio INSERT (pedidos em paralelo não passam).
+  const publico = input.origem !== "painel";
+  const moradorId = await findOrCreateMorador(
+    input.tenant, nome, telefone, bloco, apartamento, !publico,
+    publico ? await tetoUnidadesPublicas(input.tenant) : null,
+  );
+  if (moradorId === null) return { ok: false, error: MSG_UNIDADE_PUBLICA, status: 403 };
   const identifier = await nextChamadoIdentifier();
   const res = await run(
     `INSERT INTO chamados (
