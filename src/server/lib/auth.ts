@@ -16,7 +16,9 @@
  * este condomínio no claim `tenant`.
  */
 import { get, run } from "../db.ts";
-import { signOwnerToken, verifyOwnerToken, hashPin, verifyPin, hashLegado, isValidPin, generateJwtSecret } from "../core/cripto.ts";
+import {
+  signOwnerToken, verifyOwnerToken, hashPin, verifyPin, hashLegado, isValidPin, isValidPinNovo, generateJwtSecret,
+} from "../core/cripto.ts";
 import { tenantId, DEFAULT_TENANT } from "./tenancy.ts";
 
 export interface OwnerClaims {
@@ -54,37 +56,37 @@ export async function ownerHasPin(_c: unknown, tenant: string): Promise<boolean>
 }
 
 /**
- * Primeiro PIN do condomínio piloto (`default`), só numa instalação nova,
- * quando ainda não existe nenhuma linha em `owner_auth`. Condomínios de
- * verdade nascem no cadastro já com a linha criada, então nunca passam por
- * aqui, e ninguém toma um condomínio criando um PIN para ele.
+ * PIN criado pelo suporte (`x-facin-suporte` com o FACIN_SUPORTE_TOKEN do
+ * Worker; a rota confere o segredo antes de chamar aqui). Serve ao piloto
+ * `default` numa instalação nova e ao condomínio antigo que ficou sem
+ * nenhum acesso (sem PIN e sem conta). Sem o segredo, ninguém cria PIN sem
+ * login: num banco vazio, o primeiro anônimo criaria o PIN do piloto.
+ *
+ * `status` 404 quando o condomínio não existe, 409 quando já tem PIN ou
+ * conta (nunca sobrescreve), 400 quando o PIN é inválido (6 a 8 dígitos).
  */
-export async function podeCriarPrimeiroPin(tenant: string): Promise<boolean> {
-  if (tenant !== DEFAULT_TENANT) return false;
-  const any = await get<{ count: number }>("SELECT COUNT(*) as count FROM owner_auth").catch(() => null);
-  return (any?.count ?? 0) === 0;
-}
-
-/**
- * Cria o PIN do síndico do piloto. `status` 404 quando o condomínio não pode
- * criar PIN por aqui, 409 quando já existe acesso, 400 quando o PIN é
- * inválido. Nunca sobrescreve uma linha existente de `owner_auth`.
- */
-export async function setupOwnerPin(
-  _c: unknown,
+export async function criarPinPeloSuporte(
   tenant: string,
   pin: string,
 ): Promise<{ ok: boolean; status?: 400 | 404 | 409; error?: string }> {
-  if (await getOwnerAuth(tenant)) return { ok: false, status: 409, error: "O acesso deste condomínio já está criado — entre com o PIN ou com a conta." };
-  if (!(await podeCriarPrimeiroPin(tenant))) {
-    return { ok: false, status: 404, error: "Condomínio não encontrado. Para criar o seu, faça o cadastro com e-mail e senha." };
-  }
-  if (!isValidPin(pin)) return { ok: false, status: 400, error: "PIN inválido. Use de 4 a 8 dígitos." };
-  const res = await run(
+  const existe = tenant === DEFAULT_TENANT
+    || !!(await get("SELECT 1 as x FROM tenants WHERE tenant_id = ?", [tenant]).catch(() => null))
+    || !!(await getOwnerAuth(tenant));
+  if (!existe) return { ok: false, status: 404, error: "Condomínio não encontrado." };
+  if (!isValidPinNovo(pin)) return { ok: false, status: 400, error: "PIN inválido. Use de 6 a 8 dígitos." };
+  const conta = await get("SELECT 1 as x FROM tenant_contas WHERE tenant_id = ? LIMIT 1", [tenant]).catch(() => null);
+  if (conta) return { ok: false, status: 409, error: "Este condomínio tem conta: o síndico entra por ela e cria o PIN em Ajustes." };
+  const hash = await hashPin(pin);
+  const novo = await run(
     "INSERT OR IGNORE INTO owner_auth (tenant_id, pin_hash, jwt_secret) VALUES (?, ?, ?)",
-    [tenant, await hashPin(pin), generateJwtSecret()],
+    [tenant, hash, generateJwtSecret()],
   );
-  if (!res.changes) return { ok: false, status: 409, error: "O acesso deste condomínio já está criado — entre com o PIN ou com a conta." };
+  if (novo.changes) return { ok: true };
+  const vazio = await run(
+    "UPDATE owner_auth SET pin_hash = ?, updated_at = datetime('now') WHERE tenant_id = ? AND pin_hash = ''",
+    [hash, tenant],
+  );
+  if (!vazio.changes) return { ok: false, status: 409, error: "PIN já criado para este condomínio." };
   return { ok: true };
 }
 
@@ -146,14 +148,19 @@ async function assinarHmac(secret: string, dados: string): Promise<string> {
  * formato e mesmo segredo do token do PIN (core/cripto.ts confere a
  * assinatura, o tenant e a validade), com `sub: "conta"` e o id da conta.
  * A guarda relê a conta a cada pedido: conta removida ou papel trocado vale
- * na hora, sem esperar o token vencer.
+ * na hora, sem esperar o token vencer. `v` é a sessão da conta
+ * (`tenant_contas.sessao`): trocar a senha sobe a sessão e derruba só os
+ * tokens daquela conta (`encerrarSessoesDaConta`).
  */
 export async function assinarTokenConta(tenant: string, contaId: number, segundos = 24 * 60 * 60): Promise<string> {
   const row = await getOwnerAuth(tenant);
   if (!row?.jwt_secret) throw new Error("condomínio sem segredo de token");
+  const conta = await get<{ sessao: number }>(
+    "SELECT sessao FROM tenant_contas WHERE id = ? AND tenant_id = ?", [contaId, tenant],
+  );
   const header = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
   const payload = b64url(JSON.stringify({
-    sub: "conta", tenant, conta: contaId, exp: Math.floor(Date.now() / 1000) + segundos,
+    sub: "conta", tenant, conta: contaId, v: Number(conta?.sessao ?? 0), exp: Math.floor(Date.now() / 1000) + segundos,
   }));
   return `${header}.${payload}.${await assinarHmac(row.jwt_secret, `${header}.${payload}`)}`;
 }
@@ -168,6 +175,15 @@ export async function trocarSegredoDoToken(tenant: string): Promise<void> {
     "UPDATE owner_auth SET jwt_secret = ?, updated_at = datetime('now') WHERE tenant_id = ?",
     [generateJwtSecret(), tenant],
   );
+}
+
+/**
+ * Derruba os tokens de UMA conta (troca da própria senha): a sessão dela
+ * sobe e os tokens com a sessão antiga deixam de valer. As outras contas e
+ * o PIN do condomínio seguem logados.
+ */
+export async function encerrarSessoesDaConta(tenant: string, contaId: number): Promise<void> {
+  await run("UPDATE tenant_contas SET sessao = sessao + 1 WHERE id = ? AND tenant_id = ?", [contaId, tenant]);
 }
 
 /**
@@ -190,10 +206,11 @@ export async function verifyOwner(c: GuardContext): Promise<OwnerClaims | null> 
   if (payload?.sub !== "conta") return null;
   const contaId = Number(payload.conta);
   if (!Number.isInteger(contaId) || contaId <= 0) return null;
-  const conta = await get<{ papel: string }>(
-    "SELECT papel FROM tenant_contas WHERE id = ? AND tenant_id = ?", [contaId, tenant],
+  const conta = await get<{ papel: string; sessao: number }>(
+    "SELECT papel, sessao FROM tenant_contas WHERE id = ? AND tenant_id = ?", [contaId, tenant],
   ).catch(() => null);
   if (!conta) return null;
+  if (Number(payload.v ?? 0) !== Number(conta.sessao ?? 0)) return null;
   return { tenant, iss: "facin", papel: conta.papel || "sindico", contaId };
 }
 
@@ -209,14 +226,15 @@ export async function requireOwnerStrict(c: GuardContext): Promise<OwnerClaims |
 
 /**
  * PIN de um condomínio que entrou pela conta (e-mail/Google): só com o token
- * do síndico, e só quando ainda não há PIN. Trocar um PIN existente fica com
- * o suporte.
+ * do síndico e a senha da conta (a rota confere), e só quando ainda não há
+ * PIN. Trocar um PIN existente é `POST /api/owner/pin`, com o PIN atual.
+ * PIN novo tem de 6 a 8 dígitos (o login ainda aceita os antigos de 4).
  */
 export async function criarPinDaConta(
   tenant: string,
   pin: string,
 ): Promise<{ ok: boolean; status?: 400 | 409; error?: string }> {
-  if (!isValidPin(pin)) return { ok: false, status: 400, error: "PIN inválido. Use de 4 a 8 dígitos." };
+  if (!isValidPinNovo(pin)) return { ok: false, status: 400, error: "PIN inválido. Use de 6 a 8 dígitos." };
   const res = await run(
     "UPDATE owner_auth SET pin_hash = ?, updated_at = datetime('now') WHERE tenant_id = ? AND pin_hash = ''",
     [await hashPin(pin), tenant],

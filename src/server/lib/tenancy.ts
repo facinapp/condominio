@@ -39,6 +39,19 @@ export function resolveTenantId(c: {
   return DEFAULT_TENANT;
 }
 
+/**
+ * O pedido trouxe um `?tenant=` ou `x-facin-tenant` que não é um endereço
+ * válido (maiúsculas, espaço, acento)? Antes ele era ignorado e o pedido
+ * caía no piloto `default`: um chamado para `?tenant=ALFA` era gravado no
+ * condomínio errado. O index.ts responde 404.
+ */
+export function tenantInformadoInvalido(c: {
+  req?: { header?: (name: string) => string | undefined; query?: (name: string) => string | undefined | null };
+}): boolean {
+  const informados = [c.req?.query?.("tenant"), c.req?.header?.("x-facin-tenant")];
+  return informados.some((v) => typeof v === "string" && v !== "" && !TENANT_RE.test(v));
+}
+
 export function tenantId(c: Parameters<typeof resolveTenantId>[0]): string {
   return resolveTenantId(c);
 }

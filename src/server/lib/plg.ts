@@ -14,6 +14,8 @@ export const MSG_CHAMADO_PAUSADO =
   "Chamado novo está pausado neste condomínio. O aviso de 72 horas terminou. Chamado que já existe, reserva, caixa e histórico seguem normais.";
 export const MSG_UNIDADE_PAUSADA =
   "Unidade nova está pausada neste condomínio. O aviso de 72 horas terminou. Unidade que já existe segue normal.";
+export const MSG_UNIDADE_PUBLICA =
+  "Esta unidade ainda não está cadastrada e o condomínio chegou ao limite de unidades. Fale com a administração para cadastrar.";
 export const MSG_AREA_PAGA =
   `No grátis o condomínio cadastra até ${PLG.tetoAreasGratis} áreas comuns. O plano pago tira esse limite.`;
 export const MSG_RECURSO_PAGO =
@@ -237,6 +239,18 @@ export async function podeCriarChamado(tenant: string, agora: Date = new Date())
   const trava = await sincronizarCarencia(tenant, agora);
   if (trava.bloqueiaChamados) return { ok: false, error: MSG_CHAMADO_PAUSADO };
   return { ok: true };
+}
+
+/**
+ * Teto de unidades para quem cria pela página pública (anônimo): o teto do
+ * grátis mais as faixas, SEM a carência de 72 h, que é do síndico. Plano
+ * pago: sem teto (null). Quem grava confere numa instrução só
+ * (`findOrCreateMorador`), então pedidos em paralelo não passam do teto.
+ */
+export async function tetoUnidadesPublicas(tenant: string): Promise<number | null> {
+  const plano = await garantirPlano(tenant);
+  if (plano.plano === "pago") return null;
+  return tetoUnidades(plano);
 }
 
 export async function unidadeExiste(tenant: string, bloco: string, apartamento: string): Promise<boolean> {

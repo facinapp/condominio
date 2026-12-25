@@ -74,17 +74,17 @@ test("google: token forjado com o e-mail do síndico não entra; sem GOOGLE_CLIE
 
 test("setup: PIN de outro condomínio dá 404; condomínio cadastrado sem token não ganha PIN", async () => {
   const { req, sqlite } = setup();
-  const naoExiste = await req("POST", "/api/owner/setup", { pin: "1234" }, { "x-facin-tenant": "condo-alheio" });
+  const naoExiste = await req("POST", "/api/owner/setup", { pin: "123456" }, { "x-facin-tenant": "condo-alheio" });
   assert.equal(naoExiste.status, 404);
   const vitima = await criarCondominio(req, "Condomínio Alvo");
-  const ataque = await req("POST", "/api/owner/setup", { pin: "1234" }, { "x-facin-tenant": vitima.tenant });
-  assert.equal(ataque.status, 401);
+  const ataque = await req("POST", "/api/owner/setup", { pin: "123456" }, { "x-facin-tenant": vitima.tenant });
+  assert.equal(ataque.status, 404);
   const row = sqlite.prepare("SELECT pin_hash FROM owner_auth WHERE tenant_id = ?").get(vitima.tenant) as { pin_hash: string };
   assert.equal(row.pin_hash, "", "o PIN do condomínio foi criado sem login");
   const login = await req("POST", "/api/owner/login", { pin: "1234" }, { "x-facin-tenant": vitima.tenant });
   assert.equal(login.status, 401);
   // Com contas já criadas, o piloto `default` também não cria PIN sem token.
-  const piloto = await req("POST", "/api/owner/setup", { pin: "1234" });
+  const piloto = await req("POST", "/api/owner/setup", { pin: "123456" });
   assert.equal(piloto.status, 404);
 });
 
@@ -103,13 +103,13 @@ test("guarda: sem token é 401 mesmo sem PIN; token de outro condomínio também
 });
 
 test("limite: 5 PINs errados bloqueiam o 6º, até o certo; senha e cadastro também", async () => {
-  const { req } = setup();
-  assert.equal((await req("POST", "/api/owner/setup", { pin: "2468" })).status, 200);
+  const { req } = setup({ FACIN_SUPORTE_TOKEN: "segredo-do-suporte" });
+  assert.equal((await req("POST", "/api/owner/setup", { pin: "246802" }, { "x-facin-suporte": "segredo-do-suporte" })).status, 200);
   for (let i = 0; i < 5; i++) {
     const r = await req("POST", "/api/owner/login", { pin: "1111" }, { "cf-connecting-ip": "203.0.113.9" });
     assert.equal(r.status, 401);
   }
-  const bloqueado = await req("POST", "/api/owner/login", { pin: "2468" }, { "cf-connecting-ip": "203.0.113.10" });
+  const bloqueado = await req("POST", "/api/owner/login", { pin: "246802" }, { "cf-connecting-ip": "203.0.113.10" });
   assert.equal(bloqueado.status, 429);
   assert.match(String(bloqueado.body.error), /tentativas|minuto/i);
 
@@ -376,8 +376,8 @@ test("endereço: o antigo fica reservado, nomes do facin não podem e o pago no 
 });
 
 test("limite: 30 PINs errados em paralelo passam no máximo 5; senha em paralelo também", async () => {
-  const { req } = setup();
-  assert.equal((await req("POST", "/api/owner/setup", { pin: "2468" })).status, 200);
+  const { req } = setup({ FACIN_SUPORTE_TOKEN: "segredo-do-suporte" });
+  assert.equal((await req("POST", "/api/owner/setup", { pin: "246802" }, { "x-facin-suporte": "segredo-do-suporte" })).status, 200);
   const pins = await Promise.all(Array.from({ length: 30 }, (_, i) =>
     req("POST", "/api/owner/login", { pin: String(1000 + i) }, { "cf-connecting-ip": `203.0.113.${100 + i}` })));
   const passaram = pins.filter((r) => r.status !== 429).length;
@@ -392,17 +392,22 @@ test("B3: reserva e chamado públicos têm limite por IP; condomínio inexistent
   const { req, sqlite } = setup();
   const condo = await criarCondominio(req, "Condomínio Spam");
   const ip = { "cf-connecting-ip": "198.51.100.200" };
+  // Telefone e unidade de um morador do seed: a página pública não cria
+  // unidade nova acima do teto, então o limite aqui é só o de pedidos.
+  const morador = sqlite.prepare("SELECT phone, bloco, apartamento FROM moradores WHERE tenant_id = ? LIMIT 1")
+    .get(condo.tenant) as { phone: string; bloco: string; apartamento: string };
   const respostas = [];
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 32; i++) {
     respostas.push(await req("POST", `/api/public/chamados?tenant=${condo.tenant}`, {
-      nome: `Falso ${i}`, telefone: `(81) 95${String(i).padStart(3, "0")}-0000`, bloco: "Z", apartamento: String(i),
+      nome: `Falso ${i}`, telefone: morador.phone, bloco: morador.bloco, apartamento: morador.apartamento,
       categoria: "outro", descricao: "Chamado falso",
     }, ip));
   }
-  assert.equal(respostas.filter((r) => r.status === 201).length, 10);
+  // LIMITE_PUBLICO: 30 por hora por IP e condomínio.
+  assert.equal(respostas.filter((r) => r.status === 201).length, 30);
   assert.equal(respostas.at(-1)!.status, 429);
   const reserva = await req("POST", `/api/public/reservas?tenant=${condo.tenant}`, {
-    nome: "Falso", telefone: "(81) 94444-0000", bloco: "Z", apartamento: "99", area_id: await areaComTaxa(req, condo.tenant), data: proximoDiaUtil(), hora: "10:00",
+    nome: "Falso", telefone: morador.phone, bloco: morador.bloco, apartamento: morador.apartamento, area_id: await areaComTaxa(req, condo.tenant), data: proximoDiaUtil(), hora: "10:00",
   }, ip);
   assert.equal(reserva.status, 429);
   // Outro IP segue normal: o limite não tranca o condomínio para os moradores.
@@ -536,14 +541,14 @@ test("troca de senha e de PIN derrubam os tokens antigos e pedem a senha/PIN atu
   assert.equal((await req("GET", "/api/owner/moradores", undefined, novo)).status, 200);
   assert.equal((await req("POST", "/api/auth/login", { email: condo.email, senha: "nova12345" })).status, 200);
 
-  // PIN: criado uma vez com o token; trocar pede o atual.
-  assert.equal((await req("POST", "/api/owner/setup", { pin: "1357" }, novo)).status, 200);
-  assert.equal((await req("POST", "/api/owner/setup", { pin: "9999" }, novo)).status, 409);
-  assert.equal((await req("POST", "/api/owner/pin", { pin_atual: "0000", pin_novo: "2468" }, novo)).status, 401);
-  const pin = await req("POST", "/api/owner/pin", { pin_atual: "1357", pin_novo: "2468" }, novo);
+  // PIN: criado uma vez com o token e a senha da conta; trocar pede o atual.
+  assert.equal((await req("POST", "/api/owner/setup", { pin: "135790", senha: "nova12345" }, novo)).status, 200);
+  assert.equal((await req("POST", "/api/owner/setup", { pin: "999999", senha: "nova12345" }, novo)).status, 409);
+  assert.equal((await req("POST", "/api/owner/pin", { pin_atual: "000000", pin_novo: "246802" }, novo)).status, 401);
+  const pin = await req("POST", "/api/owner/pin", { pin_atual: "135790", pin_novo: "246802" }, novo);
   assert.equal(pin.status, 200, JSON.stringify(pin.body));
   assert.equal((await req("GET", "/api/owner/moradores", undefined, novo)).status, 401);
-  assert.equal((await req("POST", "/api/owner/login", { pin: "2468" }, { "x-facin-tenant": condo.tenant })).status, 200);
+  assert.equal((await req("POST", "/api/owner/login", { pin: "246802" }, { "x-facin-tenant": condo.tenant })).status, 200);
 });
 
 test("M4: sem as colunas da migração, as configurações salvas continuam aparecendo", async () => {

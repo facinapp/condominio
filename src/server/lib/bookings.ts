@@ -188,10 +188,13 @@ export async function confirmarTaxa(
   if (reserva.taxa <= 0) return { ok: false, error: "Esta reserva não tem taxa." };
   if (reserva.taxa_status === "confirmado") return { ok: false, error: "Taxa já confirmada." };
   const forma = formaPagamento.trim() || "pix";
-  await run(
-    "UPDATE reservas SET taxa_status = 'confirmado', forma_pagamento = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?",
+  // Só um pedido muda a taxa para confirmada (toque duplo ou duas abas não
+  // lançam a entrada duas vezes no caixa).
+  const mudou = await run(
+    "UPDATE reservas SET taxa_status = 'confirmado', forma_pagamento = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ? AND taxa_status <> 'confirmado'",
     [forma, reservaId, tenant],
   );
+  if (!mudou.changes) return { ok: false, error: "Taxa já confirmada." };
   await run(
     `INSERT INTO caixa_movimentos (tenant_id, data, tipo, valor, forma_pagamento, descricao, reserva_id)
      VALUES (?, ?, 'entrada', ?, ?, ?, ?)`,

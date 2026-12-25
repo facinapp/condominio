@@ -12,7 +12,7 @@
  *     Google (409): quem cadastrou o e-mail de outra pessoa com uma senha
  *     não ganha o acesso dela quando ela entrar pelo Google.
  *   - POST /api/auth/senha: a conta troca a própria senha (com a atual);
- *     todos os tokens do condomínio deixam de valer.
+ *     os tokens anteriores dessa conta deixam de valer.
  *   - POST /api/auth/slug: troca o endereço uma vez só, antes do plano pago,
  *     movendo TODAS as tabelas do condomínio, e nunca para um endereço que
  *     já tem dono ou dados (409, nada é apagado).
@@ -24,14 +24,14 @@
  */
 import { Hono } from "hono";
 import { get, run } from "../db.ts";
-import { tenantId, slugifyTenant, isValidTenantSlug } from "../lib/tenancy.ts";
+import { tenantId, slugifyTenant, isValidTenantSlug, DEFAULT_TENANT } from "../lib/tenancy.ts";
 import { signOwnerToken, hashPin, verifyPin, hashLegado, generateJwtSecret } from "../core/cripto.ts";
 import { verificarIdTokenGoogle } from "../core/google.ts";
 import {
   LIMITE_CONTA, LIMITE_IP, LIMITE_CADASTRO, ipDoPedido, tentar, devolverTentativa,
   limparTentativas, mensagemBloqueio,
 } from "../core/limite.ts";
-import { requireOwner, assinarTokenConta, trocarSegredoDoToken } from "../lib/auth.ts";
+import { requireOwner, assinarTokenConta, encerrarSessoesDaConta } from "../lib/auth.ts";
 import { recursoPago } from "../lib/plg.ts";
 import { planoThelinkpays, sincronizarPlano, thelinkpaysLigado } from "../lib/thelinkpays.ts";
 import { seedTenant } from "../seed.ts";
@@ -111,7 +111,7 @@ async function tokenDaConta(tenant: string, contaId: number): Promise<string> {
  * token nem os dados de outro condomínio.
  */
 async function criarCondominio(
-  email: string, nomeCondo: string, googleSub?: string,
+  email: string, nomeCondo: string, googleSub?: string, tentativa = 0,
 ): Promise<{ tenant: string; contaId: number }> {
   let slug = slugifyTenant(nomeCondo) || slugifyTenant(email.split("@")[0]);
   if (!isValidTenantSlug(slug)) slug = `condo-${Date.now().toString(36)}`;
@@ -123,7 +123,15 @@ async function criarCondominio(
     n++;
   }
   await limparPlanoSolto(candidate);
-  await run("INSERT INTO tenants (tenant_id, nome, whatsapp) VALUES (?, ?, '')", [candidate, nomeCondo]);
+  // Dois cadastros com o mesmo nome ao mesmo tempo: o segundo perde a chave
+  // primária de `tenants` e tenta o próximo endereço (antes, erro 500).
+  const criado = await run(
+    "INSERT OR IGNORE INTO tenants (tenant_id, nome, whatsapp) VALUES (?, ?, '')", [candidate, nomeCondo],
+  );
+  if (!criado.changes) {
+    if (tentativa >= 20) throw new Error("não achei endereço livre para o cadastro");
+    return criarCondominio(email, nomeCondo, googleSub, tentativa + 1);
+  }
   await garantirSegredo(candidate);
   const res = await run(
     "INSERT INTO tenant_contas (tenant_id, email, nome, senha_hash, google_sub) VALUES (?, ?, ?, '', ?)",
@@ -192,11 +200,17 @@ authRoutes.post("/api/auth/google", async (c) => {
   const body = await c.req.json().catch(() => null) as { id_token?: string; nome_condominio?: string; nome_estudio?: string } | null;
   const claims = await verificarIdTokenGoogle(clientId, String(body?.id_token ?? ""));
   if (!claims) return c.json({ error: "Não consegui confirmar sua conta Google — tente de novo." }, 401);
-  // 1. Conta que já é deste Google: entra.
-  const porSub = await get<{ id: number; tenant_id: string }>(
-    "SELECT id, tenant_id FROM tenant_contas WHERE google_sub = ? AND COALESCE(google_sub, '') <> ''", [claims.sub],
+  // 1. Conta que já é deste Google: entra, se o e-mail verificado for o da
+  // conta. O código antigo gravava o `google_sub` de um token sem assinatura
+  // na conta de qualquer e-mail: quem plantou o próprio id na conta da
+  // vítima chegaria aqui com o Google verdadeiro dele, de outro e-mail.
+  const porSub = await get<{ id: number; tenant_id: string; email: string }>(
+    "SELECT id, tenant_id, email FROM tenant_contas WHERE google_sub = ? AND COALESCE(google_sub, '') <> ''", [claims.sub],
   ).catch(() => null);
   if (porSub) {
+    if (porSub.email.trim().toLowerCase() !== claims.email.trim().toLowerCase()) {
+      return c.json({ error: "Esta conta Google não confere com o e-mail cadastrado. Entre com e-mail e senha." }, 409);
+    }
     return c.json({ ok: true, token: await tokenDaConta(porSub.tenant_id, porSub.id), tenant: porSub.tenant_id });
   }
   const porEmail = await get<{ id: number; tenant_id: string; senha_hash: string; google_sub: string | null }>(
@@ -223,9 +237,10 @@ authRoutes.post("/api/auth/google", async (c) => {
 });
 
 /**
- * A conta logada troca a própria senha, com a senha atual. O segredo do
- * token do condomínio é trocado: todo token anterior (desta e das outras
- * contas, e do PIN) deixa de valer, e a resposta traz um token novo.
+ * A conta logada troca a própria senha, com a senha atual. Os tokens
+ * anteriores DESTA conta deixam de valer (sessão da conta), e a resposta
+ * traz um token novo. As outras contas e o PIN seguem: um zelador que troca
+ * a senha não derruba o síndico.
  */
 authRoutes.post("/api/auth/senha", async (c) => {
   const owner = await requireOwner(c as never);
@@ -248,7 +263,7 @@ authRoutes.post("/api/auth/senha", async (c) => {
   }
   await limparTentativas(chaveConta);
   await run("UPDATE tenant_contas SET senha_hash = ? WHERE id = ?", [await hashPin(nova), conta.id]);
-  await trocarSegredoDoToken(owner.tenant);
+  await encerrarSessoesDaConta(owner.tenant, conta.id);
   return c.json({ ok: true, token: await assinarTokenConta(owner.tenant, conta.id) });
 });
 
@@ -271,6 +286,8 @@ authRoutes.post("/api/auth/slug", async (c) => {
   const slug = String(body?.slug ?? "").trim().toLowerCase();
   if (!isValidTenantSlug(slug)) return c.json({ error: "Slug inválido. Use letras minúsculas, números e hífen." }, 400);
   if (slug === tenant) return c.json({ error: "Este já é o endereço do condomínio." }, 400);
+  // O piloto não troca: sem o `default`, ele ficaria sem dono para sempre.
+  if (tenant === DEFAULT_TENANT) return c.json({ error: "O endereço do condomínio piloto não muda. Fale com o suporte." }, 403);
   const atual = await get<{ slug_trocado_em: string }>(
     "SELECT slug_trocado_em FROM tenants WHERE tenant_id = ?", [tenant],
   ).catch(() => null);

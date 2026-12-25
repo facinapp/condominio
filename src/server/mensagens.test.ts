@@ -34,16 +34,16 @@ test("mensagens: textos de chamado e reserva", () => {
 test("mensagens: criar campanha manual respeita opt-out", async () => {
   const { db } = makeTestDb();
   const app = createApp();
-  const env = { DB: db as never };
+  const env = { DB: db as never, FACIN_SUPORTE_TOKEN: "suporte-dos-testes" };
   const req = async (path: string, init?: RequestInit) => {
-    const res = await app.request(path, { ...init, headers: { "content-type": "application/json" } }, env);
+    const res = await app.request(path, { ...init, headers: { "content-type": "application/json", "x-facin-suporte": "suporte-dos-testes" } }, env);
     const body = await res.json().catch(() => ({}));
     return { res, body: body as Record<string, any> };
   };
   await req("/api/public/areas");
-  const setupPin = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+  const setupPin = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "135790" }) });
   assert.equal(setupPin.res.status, 200);
-  const login = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+  const login = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "135790" }) });
   assert.equal(login.res.status, 200);
   const auth = async (path: string, init?: RequestInit) => {
     const res = await app.request(path, {

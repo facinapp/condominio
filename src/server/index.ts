@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { bindDatabase, d1Database, type Database } from "./db.ts";
 import { ensureSeeded } from "./seed.ts";
-import { resolveTenantId } from "./lib/tenancy.ts";
+import { resolveTenantId, tenantInformadoInvalido } from "./lib/tenancy.ts";
 import { requireOwner, requireOwnerStrict } from "./lib/auth.ts";
 import { podeAcessar } from "./lib/papeis.ts";
 import { publicRoutes } from "./routes/public.ts";
@@ -55,6 +55,9 @@ export function createApp(): Hono<Env> {
       bindDatabase(raw as Database);
     } else {
       bindDatabase(d1Database(c.env.DB));
+    }
+    if (c.req.path.startsWith("/api/") && tenantInformadoInvalido(c as never)) {
+      return c.json({ error: "Condomínio não encontrado." }, 404);
     }
     c.set("tenantId", resolveTenantId(c as never));
     configurarThelinkpays(c.env as never);

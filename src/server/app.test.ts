@@ -17,7 +17,7 @@ function nextWorkday(): string {
 async function setup(envExtra: Record<string, unknown> = {}, opts: { session?: boolean } = {}) {
   const { db } = makeTestDb();
   const app = createApp();
-  const env = { DB: db as never, ...envExtra };
+  const env = { DB: db as never, FACIN_SUPORTE_TOKEN: "suporte-dos-testes", ...envExtra };
   const call = async (path: string, init?: RequestInit, headers?: Record<string, string>) => {
     const res = await app.request(path, { ...init, headers: { "content-type": "application/json", ...(headers ?? {}) } }, env);
     const body = await res.json().catch(() => ({}));
@@ -25,11 +25,12 @@ async function setup(envExtra: Record<string, unknown> = {}, opts: { session?: b
   };
   let token = "";
   if (opts.session !== false) {
-    const criado = await call("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+    // O PIN do piloto sai pelo suporte (sem o segredo, o setup é 404).
+    const criado = await call("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "135790" }) }, { "x-facin-suporte": "suporte-dos-testes" });
     if (criado.res.status !== 200) {
       throw new Error(`PIN de teste não foi criado: ${criado.res.status} ${JSON.stringify(criado.body)}`);
     }
-    const login = await call("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+    const login = await call("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "135790" }) });
     if (login.res.status !== 200 || !login.body.token) {
       throw new Error(`login de teste falhou: ${login.res.status}`);
     }
@@ -257,13 +258,15 @@ test("API: PIN setup, login e bloqueio após criar", async () => {
   const { req } = await setup({}, { session: false });
   const status0 = await req("/api/owner/status");
   assert.equal(status0.body.hasPin, false);
-  const setupPin = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1234" }) });
+  const semSuporte = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "123456" }) });
+  assert.equal(semSuporte.res.status, 404);
+  const setupPin = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "123456" }) }, { "x-facin-suporte": "suporte-dos-testes" });
   assert.equal(setupPin.res.status, 200);
-  const again = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "5678" }) });
+  const again = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "567890" }) }, { "x-facin-suporte": "suporte-dos-testes" });
   assert.equal(again.res.status, 409);
   const bad = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "0000" }) });
   assert.equal(bad.res.status, 401);
-  const ok = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1234" }) });
+  const ok = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "123456" }) });
   assert.equal(ok.res.status, 200);
   assert.ok(ok.body.token);
   const blocked = await req("/api/owner/chamados");
@@ -359,8 +362,8 @@ test("API: troca de slug atualiza tenant e mantém isolamento", async () => {
   });
   assert.equal(old.res.status, 401);
   const setupAntigo = await req("/api/owner/setup", {
-    method: "POST", body: JSON.stringify({ pin: "9753" }),
-  }, { "x-facin-tenant": oldTenant });
+    method: "POST", body: JSON.stringify({ pin: "975310" }),
+  }, { "x-facin-tenant": oldTenant, "x-facin-suporte": "suporte-dos-testes" });
   assert.equal(setupAntigo.res.status, 404);
   // Uma troca só.
   const deNovoSlug = await req("/api/auth/slug", {
@@ -457,15 +460,15 @@ test("guarda: aceita só o token do próprio condomínio", async () => {
   });
   assert.ok(cruzado.res.status === 401 || cruzado.res.status === 403);
 
-  // Com condomínios já cadastrados, o setup sem token não cria PIN do piloto.
-  const pinSetup = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1357" }) });
+  // Sem o segredo do suporte, o setup sem token não cria PIN do piloto.
+  const pinSetup = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "135790" }) });
   assert.equal(pinSetup.res.status, 404);
-  // O síndico logado cria o PIN do próprio condomínio, uma vez.
-  const pinConta = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "1357" }) }, {
+  // O síndico logado cria o PIN do próprio condomínio, uma vez, com a senha da conta.
+  const pinConta = await req("/api/owner/setup", { method: "POST", body: JSON.stringify({ pin: "135790", senha: "senha12" }) }, {
     authorization: `Bearer ${conta.body.token}`, "x-facin-tenant": conta.body.tenant,
   });
   assert.equal(pinConta.res.status, 200);
-  const pin = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "1357" }) }, { "x-facin-tenant": conta.body.tenant });
+  const pin = await req("/api/owner/login", { method: "POST", body: JSON.stringify({ pin: "135790" }) }, { "x-facin-tenant": conta.body.tenant });
   assert.equal(pin.res.status, 200);
   const comPin = await req("/api/owner/chamados", undefined, { authorization: `Bearer ${pin.body.token}`, "x-facin-tenant": conta.body.tenant });
   assert.equal(comPin.res.status, 200);

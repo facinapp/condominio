@@ -9,14 +9,15 @@
  * Condomínio que não existe (sem linha em `tenants`, fora o piloto
  * `default`) responde 404 antes de qualquer coisa: não cria linha de plano
  * nem morador. Reserva e chamado têm limite por IP e condomínio
- * (LIMITE_PUBLICO, 10 por hora), contado antes de criar.
+ * (LIMITE_PUBLICO, 30 por hora), contado depois de validar e antes de gravar.
+ * Unidade nova pela página pública só entra abaixo do teto do plano.
  * Não existe consulta, cancelamento nem remarcação pública por código ou
  * telefone.
  */
 import { Hono } from "hono";
 import { get, query } from "../db.ts";
 import { tenantId, DEFAULT_TENANT } from "../lib/tenancy.ts";
-import { LIMITE_PUBLICO, ipDoPedido, tentar, devolverTentativa, mensagemBloqueio } from "../core/limite.ts";
+import { LIMITE_PUBLICO, ipDoPedido, tentar, mensagemBloqueio } from "../core/limite.ts";
 
 /** Só condomínio cadastrado (ou o piloto) tem página pública. */
 async function condominioExiste(tenant: string): Promise<boolean> {
@@ -26,6 +27,17 @@ async function condominioExiste(tenant: string): Promise<boolean> {
 }
 
 const NAO_ENCONTRADO = { error: "Condomínio não encontrado." };
+
+/**
+ * Limite das criações públicas (reserva e chamado), por condomínio e IP:
+ * LIMITE_PUBLICO (30 por hora, sem dobrar). Contado só depois de o pedido
+ * passar na validação, então erro de formulário e JSON quebrado não gastam
+ * a vez de quem divide o Wi-Fi do prédio. Não há teto do condomínio inteiro
+ * (um estranho trancaria a página para todos os moradores).
+ */
+function limitePublico(c: { req?: { header?: (name: string) => string | undefined } }, tenant: string): Promise<number> {
+  return tentar([[`pub:${tenant}:${ipDoPedido(c)}`, LIMITE_PUBLICO]]);
+}
 import { getSettings, horarioDoDia, nomeDaLoja, pixDaLoja } from "../lib/settings.ts";
 import { createReserva } from "../lib/create-booking.ts";
 import { getReservaByIdentifier, hasConflict } from "../lib/bookings.ts";
@@ -136,9 +148,6 @@ publicRoutes.post("/api/public/reservas", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
   if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
-  const chave = `pub:${tenant}:${ipDoPedido(c)}`;
-  const espera = await tentar([[chave, LIMITE_PUBLICO]]);
-  if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
   const body = await c.req.json().catch(() => null) as {
     nome?: string; telefone?: string; bloco?: string; apartamento?: string;
     area_id?: number; data?: string; hora?: string; observacoes?: string;
@@ -156,12 +165,12 @@ publicRoutes.post("/api/public/reservas", async (c) => {
       hora: String(body.hora ?? ""),
       observacoes: body.observacoes ?? "",
       origem: "publico",
+      limite: () => limitePublico(c, tenant),
     },
     (c.env ?? {}) as Record<string, unknown>,
   );
   if (!result.ok) {
-    // Dado digitado errado não gasta a vez; horário ocupado e limite do plano gastam.
-    if ((result.status ?? 400) === 400) await devolverTentativa(chave);
+    if (result.status === 429) return c.json({ error: mensagemBloqueio(result.espera ?? 60) }, 429);
     return c.json({ error: result.error }, result.status ?? 400);
   }
   const settings = await getSettings(tenant);
@@ -195,9 +204,6 @@ publicRoutes.post("/api/public/chamados", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
   if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
-  const chave = `pub:${tenant}:${ipDoPedido(c)}`;
-  const espera = await tentar([[chave, LIMITE_PUBLICO]]);
-  if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
   const body = await c.req.json().catch(() => null) as {
     nome?: string; telefone?: string; bloco?: string; apartamento?: string;
     categoria?: string; descricao?: string;
@@ -212,10 +218,11 @@ publicRoutes.post("/api/public/chamados", async (c) => {
     categoria: body.categoria ?? "",
     descricao: body.descricao ?? "",
     origem: "publico",
+    limite: () => limitePublico(c, tenant),
   });
   if (!result.ok) {
-    if ((result.status ?? 400) === 400) await devolverTentativa(chave);
-    return c.json({ error: result.error }, result.status ?? 400);
+    if (result.status === 429) return c.json({ error: mensagemBloqueio(result.espera ?? 60) }, 429);
+    return c.json({ error: result.error }, (result.status ?? 400) as 400);
   }
   return c.json({ ok: true, identifier: result.identifier, chamadoId: result.chamadoId }, 201);
 });

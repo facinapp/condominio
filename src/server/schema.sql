@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS tenant_contas (
   senha_hash TEXT NOT NULL DEFAULT '',
   google_sub TEXT DEFAULT '',
   papel TEXT NOT NULL DEFAULT 'sindico',
+  -- Sessão da conta: trocar a senha sobe o número e derruba só os tokens dela.
+  sessao INTEGER NOT NULL DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_tenant_contas_tenant ON tenant_contas(tenant_id);

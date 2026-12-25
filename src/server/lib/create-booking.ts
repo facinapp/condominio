@@ -21,7 +21,7 @@ import { nextReservaIdentifier } from "./identifiers.ts";
 import { getSettings, horarioDoDia, nomeDaLoja, pixDaLoja } from "./settings.ts";
 import { hasConflict } from "./bookings.ts";
 import { buildPixPayload } from "../core/pix.ts";
-import { podeNovaUnidade } from "./plg.ts";
+import { podeNovaUnidade, tetoUnidadesPublicas, MSG_UNIDADE_PUBLICA } from "./plg.ts";
 
 export interface CreateReservaInput {
   tenant: string;
@@ -34,13 +34,21 @@ export interface CreateReservaInput {
   hora: string;
   observacoes?: string;
   origem?: string;
+  /**
+   * Limite da página pública, chamado depois de validar tudo e antes de
+   * gravar (erro de formulário não gasta a vez). Devolve os segundos de
+   * espera (0 = segue).
+   */
+  limite?: () => Promise<number>;
 }
 
 export interface CreateReservaResult {
   ok: boolean;
   error?: string;
-  /** Status HTTP do erro: 400 dado inválido, 403 limite do plano, 409 horário ocupado. */
-  status?: 400 | 403 | 409;
+  /** Status HTTP do erro: 400 dado inválido, 403 limite do plano, 409 horário ocupado, 429 limite público. */
+  status?: 400 | 403 | 409 | 429;
+  /** Segundos de espera quando `status` é 429. */
+  espera?: number;
   reservaId?: number;
   identifier?: string;
   moradorId?: number;
@@ -64,6 +72,12 @@ export function isPastDateTime(dateISO: string, timeHHMM: string, now: Date): bo
   return slot.getTime() < now.getTime();
 }
 
+/**
+ * Acha o morador pelo telefone ou cria. `tetoUnidades` (página pública):
+ * a criação de morador numa unidade NOVA só acontece se o condomínio ainda
+ * está abaixo do teto, conferido na mesma instrução do INSERT (pedidos em
+ * paralelo não passam). Devolve null quando o teto barrou.
+ */
 export async function findOrCreateMorador(
   tenant: string,
   nome: string,
@@ -71,7 +85,8 @@ export async function findOrCreateMorador(
   bloco: string,
   apartamento: string,
   atualizar = true,
-): Promise<number> {
+  tetoUnidades: number | null = null,
+): Promise<number | null> {
   const existing = await get<{ id: number }>(
     "SELECT id FROM moradores WHERE tenant_id = ? AND phone = ?",
     [tenant, telefone],
@@ -84,11 +99,36 @@ export async function findOrCreateMorador(
     );
     return existing.id;
   }
+  if (tetoUnidades !== null) {
+    const res = await run(
+      `INSERT INTO moradores (tenant_id, name, bloco, apartamento, phone)
+       SELECT ?, ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM moradores WHERE tenant_id = ? AND lower(trim(bloco)) = lower(trim(?)) AND lower(trim(apartamento)) = lower(trim(?))
+       ) OR (
+         SELECT COUNT(*) FROM (
+           SELECT 1 FROM moradores WHERE tenant_id = ? GROUP BY lower(trim(bloco)), lower(trim(apartamento))
+         )
+       ) < ?`,
+      [tenant, nome, bloco, apartamento, telefone, tenant, bloco, apartamento, tenant, tetoUnidades],
+    );
+    return res.changes ? Number(res.lastInsertRowid) : null;
+  }
   const res = await run(
     "INSERT INTO moradores (tenant_id, name, bloco, apartamento, phone) VALUES (?, ?, ?, ?, ?)",
     [tenant, nome, bloco, apartamento, telefone],
   );
   return Number(res.lastInsertRowid);
+}
+
+/** Apaga o morador criado por um pedido que não foi gravado (horário tomado na corrida). */
+export async function desfazerMoradorNovo(tenant: string, moradorId: number): Promise<void> {
+  await run(
+    `DELETE FROM moradores WHERE id = ? AND tenant_id = ?
+       AND NOT EXISTS (SELECT 1 FROM reservas WHERE tenant_id = ? AND morador_id = ?)
+       AND NOT EXISTS (SELECT 1 FROM chamados WHERE tenant_id = ? AND morador_id = ?)`,
+    [moradorId, tenant, tenant, moradorId, tenant, moradorId],
+  );
 }
 
 export async function createReserva(
@@ -150,7 +190,18 @@ export async function createReserva(
     if (!unidade.ok) return { ok: false, error: unidade.error, status: 403 };
   }
 
-  const moradorId = await findOrCreateMorador(tenant, nome, telefone, bloco, apartamento, input.origem === "painel");
+  if (input.limite) {
+    const espera = await input.limite();
+    if (espera > 0) return { ok: false, status: 429, espera };
+  }
+
+  const publico = input.origem !== "painel";
+  const moradorId = await findOrCreateMorador(
+    tenant, nome, telefone, bloco, apartamento, !publico,
+    publico ? await tetoUnidadesPublicas(tenant) : null,
+  );
+  if (moradorId === null) return { ok: false, error: MSG_UNIDADE_PUBLICA, status: 403 };
+  const moradorNovo = !jaMorador;
   const identifier = await nextReservaIdentifier();
   const taxa = area.taxa;
   let taxaStatus = taxa > 0 ? "pendente" : "isento";
@@ -171,16 +222,28 @@ export async function createReserva(
     taxaStatus = "pendente";
   }
 
+  // O horário é conferido de novo na própria instrução do INSERT: dois
+  // pedidos ao mesmo tempo para o mesmo horário gravam uma reserva só.
   const res = await run(
     `INSERT INTO reservas (
       tenant_id, identifier, morador_id, area_id, scheduled_date, start_time, end_time,
       status, origem, observacoes, taxa, taxa_status, taxa_pix
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pendente', ?, ?, ?, ?, ?)`,
+    ) SELECT ?, ?, ?, ?, ?, ?, ?, 'pendente', ?, ?, ?, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM reservas
+        WHERE tenant_id = ? AND area_id = ? AND scheduled_date = ?
+          AND status IN ('pendente', 'aprovada') AND start_time < ? AND end_time > ?
+      )`,
     [
       tenant, identifier, moradorId, area.id, input.data, input.hora, endTime,
       input.origem ?? "publico", input.observacoes ?? "", taxa, taxaStatus, taxaPix,
+      tenant, area.id, input.data, endTime, input.hora,
     ],
   );
+  if (!res.changes) {
+    if (moradorNovo) await desfazerMoradorNovo(tenant, moradorId);
+    return { ok: false, error: "Este horário já está reservado nesta área.", status: 409 };
+  }
 
   return {
     ok: true,

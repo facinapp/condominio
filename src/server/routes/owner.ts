@@ -12,7 +12,7 @@ import { Hono } from "hono";
 import { get, query, run } from "../db.ts";
 import { tenantId } from "../lib/tenancy.ts";
 import {
-  requireOwner, requireOwnerStrict, setupOwnerPin, loginOwnerPin, ownerHasPin, criarPinDaConta,
+  requireOwner, requireOwnerStrict, criarPinPeloSuporte, loginOwnerPin, ownerHasPin, criarPinDaConta,
   trocarSegredoDoToken, assinarTokenConta,
 } from "../lib/auth.ts";
 import { nivelDoPapel, PAPEIS } from "../lib/papeis.ts";
@@ -33,7 +33,8 @@ import {
 } from "../lib/lembretes.ts";
 import { ensureSeeded } from "../seed.ts";
 import { contarChamadoResolvido, painelPlano, podeNovaUnidade, podeNovaArea, podeNovaPessoaPainel, relatorioPeriodo, caixaPeriodo, recursoPago, MSG_RECURSO_PAGO } from "../lib/plg.ts";
-import { hashPin, verifyPin, isValidPin, signOwnerToken } from "../core/cripto.ts";
+import { hashPin, verifyPin, isValidPinNovo, signOwnerToken } from "../core/cripto.ts";
+import { segredoConfere } from "./thelinkpays.ts";
 import { waMeLink, chamadoRetornoMessage } from "../../shared/mensagens.ts";
 
 export const ownerRoutes = new Hono();
@@ -46,11 +47,15 @@ async function guard(c: Parameters<typeof requireOwner>[0]) {
   return (await requireOwner(c)) !== null;
 }
 
-// Sem token, o setup só cria o primeiro PIN do piloto (`default`) numa
-// instalação nova. Um condomínio cadastrado só cria o PIN já logado na conta.
+// Criar o PIN do condomínio. Logado: só o síndico, com a senha da conta
+// (um token roubado não cria um PIN para ficar com o acesso). Sem login:
+// só o suporte, com o segredo FACIN_SUPORTE_TOKEN no header
+// `x-facin-suporte` (o piloto `default` numa instalação nova, ou o
+// condomínio antigo sem PIN e sem conta). Sem o segredo, 404.
+// PIN novo: 6 a 8 dígitos.
 ownerRoutes.post("/api/owner/setup", async (c) => {
   const tenant = tenantId(c);
-  const body = await c.req.json().catch(() => null) as { pin?: string } | null;
+  const body = await c.req.json().catch(() => null) as { pin?: string; senha?: string } | null;
   const pin = String(body?.pin ?? "");
   const logado = await requireOwner(c as never);
   if (logado) {
@@ -58,18 +63,32 @@ ownerRoutes.post("/api/owner/setup", async (c) => {
     if (nivelDoPapel(logado.papel) !== "dono") {
       return c.json({ error: "Só o síndico cria o PIN do condomínio." }, 403);
     }
+    if (logado.contaId) {
+      const conta = await get<{ email: string; senha_hash: string }>(
+        "SELECT email, senha_hash FROM tenant_contas WHERE id = ? AND tenant_id = ?", [logado.contaId, tenant],
+      );
+      if (!conta) return c.json({ error: "Login necessário." }, 401);
+      if (!conta.senha_hash) {
+        return c.json({ error: "Crie a senha da conta antes de criar o PIN." }, 400);
+      }
+      const chaveConta = `senha:${conta.email}`;
+      const espera = await tentar([[chaveConta, LIMITE_CONTA], [`ip:${ipDoPedido(c)}`, LIMITE_IP]]);
+      if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
+      if (!(await verifyPin(String(body?.senha ?? ""), conta.senha_hash))) {
+        return c.json({ error: "Confirme com a senha da sua conta." }, 401);
+      }
+      await limparTentativas(chaveConta);
+    }
     const result = await criarPinDaConta(tenant, pin);
     if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
     return c.json({ ok: true });
   }
-  if (await ownerHasPin(c, tenant)) {
-    return c.json({ error: "PIN já criado para este condomínio — entre com o PIN." }, 409);
+  const segredo = (c.env as Record<string, unknown> | undefined)?.FACIN_SUPORTE_TOKEN;
+  if (typeof segredo !== "string" || !segredo || !segredoConfere(segredo, c.req.header("x-facin-suporte") ?? "")) {
+    return c.json({ error: "Não encontrado." }, 404);
   }
-  const result = await setupOwnerPin(c, tenant, pin);
-  if (!result.ok) {
-    if (result.status === 409) return c.json({ error: "Entre com a conta do condomínio para criar o PIN." }, 401);
-    return c.json({ error: result.error }, result.status ?? 400);
-  }
+  const result = await criarPinPeloSuporte(tenant, pin);
+  if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
   return c.json({ ok: true });
 });
 
@@ -97,7 +116,7 @@ ownerRoutes.post("/api/owner/pin", async (c) => {
   const tenant = owner.tenant;
   const body = await c.req.json().catch(() => null) as { pin_atual?: string; pin_novo?: string } | null;
   const novo = String(body?.pin_novo ?? "");
-  if (!isValidPin(novo)) return c.json({ error: "PIN inválido. Use de 4 a 8 dígitos." }, 400);
+  if (!isValidPinNovo(novo)) return c.json({ error: "PIN inválido. Use de 6 a 8 dígitos." }, 400);
   const row = await get<{ pin_hash: string }>("SELECT pin_hash FROM owner_auth WHERE tenant_id = ?", [tenant]);
   if (!row?.pin_hash) return c.json({ error: "Este condomínio ainda não tem PIN. Crie o PIN primeiro." }, 400);
   const chaveConta = `pin:${tenant}`;
@@ -246,10 +265,21 @@ ownerRoutes.patch("/api/owner/reservas/:id/status", async (c) => {
       return c.json({ error: "Este horário já está reservado nesta área." }, 409);
     }
   }
-  await run(
-    "UPDATE reservas SET status = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?",
-    [to, id, tenant],
+  // Muda só se o status ainda é o lido (dois cliques ao mesmo tempo mudam
+  // uma vez) e, para aprovar, se o horário segue livre na mesma instrução.
+  const mudou = await run(
+    `UPDATE reservas SET status = ?, updated_at = datetime('now')
+     WHERE id = ? AND tenant_id = ? AND status = ?
+       AND (? <> 'aprovada' OR NOT EXISTS (
+         SELECT 1 FROM reservas o
+         WHERE o.tenant_id = reservas.tenant_id AND o.area_id = reservas.area_id
+           AND o.scheduled_date = reservas.scheduled_date AND o.id <> reservas.id
+           AND o.status IN ('pendente', 'aprovada')
+           AND o.start_time < reservas.end_time AND o.end_time > reservas.start_time
+       ))`,
+    [to, id, tenant, reserva.status, to],
   );
+  if (!mudou.changes) return c.json({ error: "A reserva mudou enquanto você mexia. Abra de novo." }, 409);
   const settings = await getSettings(tenant);
   const shopName = await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined);
   if (to === "aprovada") {
