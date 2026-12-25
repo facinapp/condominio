@@ -42,24 +42,32 @@ O que o app garante hoje (testes em `src/server/seguranca.test.ts`):
   condomínio (`owner_auth.jwt_secret`). Sem token, 401, mesmo sem PIN. Não
   há Cloudflare Access, PIN global (`FACIN_OWNER_PIN`) nem segredo global
   (`FACIN_JWT_SECRET`).
-- `/api/owner/setup` sem token só cria o primeiro PIN do piloto `default`
-  numa instalação nova; para outro condomínio, 404. O síndico logado cria o
-  PIN da própria conta.
+- `/api/owner/setup` sem token só funciona para o suporte (header
+  `x-facin-suporte` com `FACIN_SUPORTE_TOKEN`): o PIN do piloto `default` ou
+  de um condomínio antigo sem PIN e sem conta. Sem o segredo, 404. O síndico
+  logado cria o PIN em Ajustes, com a senha da conta. PIN novo tem de 6 a 8
+  dígitos; o login ainda aceita os antigos de 4.
 - Login com Google confere o `id_token` no Google. Sem `GOOGLE_CLIENT_ID`,
   as rotas do Google respondem 503.
 - Limite de tentativas (tabela `tentativas_login`, contado antes de
   conferir, então pedidos em paralelo não furam): 5 por PIN ou e-mail, 20
-  por IP em 15 min; cadastro no máximo 5 por IP por hora; reserva e chamado
-  públicos 10 por hora por IP e condomínio. Cada bloqueio seguido dobra.
-  PIN e senha em PBKDF2.
+  por IP em 15 min, e um teto por dia (20 por PIN ou e-mail, 100 por IP);
+  cadastro no máximo 5 por IP por hora; reserva e chamado públicos 30 por
+  hora por IP e condomínio, contados depois de validar (erro de formulário
+  não conta). PIN e senha em PBKDF2.
 - Equipe com papel: porteiro e zelador só veem reservas, chamados, avisos e
   áreas; subsíndico e administradora não mexem em Ajustes (Pix), endereço,
   equipe, PIN nem plano. O síndico remove alguém com
   `DELETE /api/owner/equipe/:id` e o acesso cai na hora.
-- Troca de senha (`POST /api/auth/senha`) e de PIN (`POST /api/owner/pin`)
-  pedem a atual e derrubam todos os tokens do condomínio.
-- Google só entra pela conta ligada àquele Google; e-mail com conta de
+- Troca de senha (`POST /api/auth/senha`) e de PIN (`POST /api/owner/pin`),
+  também em Ajustes, pedem a atual. A senha derruba os tokens daquela conta;
+  o PIN, todos os do condomínio.
+- Google só entra pela conta ligada àquele Google e com o mesmo e-mail
+  verificado (id plantado na base antiga dá 409); e-mail com conta de
   senha não é ligado ao Google (409).
+- Reserva no mesmo horário, confirmação de taxa e mudança de status são
+  conferidas na própria instrução do D1: pedidos em paralelo gravam uma vez.
+  A página pública não cria unidade acima do teto do plano.
 - O plano pago vem só do thelinkpays ou do suporte (`/api/suporte/plano`,
   header `x-facin-suporte` com o segredo `FACIN_SUPORTE_TOKEN`).
   `POST /api/owner/plano` responde 403.
