@@ -3,15 +3,21 @@
  *
  * O PIN (setup/login/status) é público por necessidade; o resto passa pela
  * guarda do index.ts e exige o token do síndico do próprio condomínio.
- * O login por PIN tem limite de tentativas por condomínio e por IP.
+ * O login por PIN tem limite de tentativas por condomínio e por IP, contado
+ * antes de conferir (core/limite.ts `tentar`), então uma rajada em paralelo
+ * não passa do limite. A equipe só alcança as rotas do papel dela
+ * (lib/papeis.ts, aplicado na guarda do index.ts).
  */
 import { Hono } from "hono";
 import { get, query, run } from "../db.ts";
 import { tenantId } from "../lib/tenancy.ts";
-import { requireOwner, requireOwnerStrict, setupOwnerPin, loginOwnerPin, ownerHasPin, criarPinDaConta } from "../lib/auth.ts";
 import {
-  LIMITE_CONTA, LIMITE_IP, ipDoPedido, segundosBloqueado, registrarTentativa,
-  limparTentativas, mensagemBloqueio,
+  requireOwner, requireOwnerStrict, setupOwnerPin, loginOwnerPin, ownerHasPin, criarPinDaConta,
+  trocarSegredoDoToken, assinarTokenConta,
+} from "../lib/auth.ts";
+import { nivelDoPapel, PAPEIS } from "../lib/papeis.ts";
+import {
+  LIMITE_CONTA, LIMITE_IP, ipDoPedido, tentar, limparTentativas, mensagemBloqueio,
 } from "../core/limite.ts";
 import { getSettings, nomeDaLoja } from "../lib/settings.ts";
 import { createReserva } from "../lib/create-booking.ts";
@@ -27,7 +33,7 @@ import {
 } from "../lib/lembretes.ts";
 import { ensureSeeded } from "../seed.ts";
 import { contarChamadoResolvido, painelPlano, podeNovaUnidade, podeNovaArea, podeNovaPessoaPainel, relatorioPeriodo, caixaPeriodo, recursoPago, MSG_RECURSO_PAGO } from "../lib/plg.ts";
-import { hashPin } from "../core/cripto.ts";
+import { hashPin, verifyPin, isValidPin, signOwnerToken } from "../core/cripto.ts";
 import { waMeLink, chamadoRetornoMessage } from "../../shared/mensagens.ts";
 
 export const ownerRoutes = new Hono();
@@ -46,7 +52,12 @@ ownerRoutes.post("/api/owner/setup", async (c) => {
   const tenant = tenantId(c);
   const body = await c.req.json().catch(() => null) as { pin?: string } | null;
   const pin = String(body?.pin ?? "");
-  if (await requireOwner(c as never)) {
+  const logado = await requireOwner(c as never);
+  if (logado) {
+    // Só o síndico cria o PIN: o PIN dá acesso de dono.
+    if (nivelDoPapel(logado.papel) !== "dono") {
+      return c.json({ error: "Só o síndico cria o PIN do condomínio." }, 403);
+    }
     const result = await criarPinDaConta(tenant, pin);
     if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
     return c.json({ ok: true });
@@ -65,17 +76,44 @@ ownerRoutes.post("/api/owner/setup", async (c) => {
 ownerRoutes.post("/api/owner/login", async (c) => {
   const tenant = tenantId(c);
   const body = await c.req.json().catch(() => null) as { pin?: string } | null;
-  const chaves = [`pin:${tenant}`, `ip:${ipDoPedido(c)}`];
-  const espera = await segundosBloqueado(chaves);
+  const chaveConta = `pin:${tenant}`;
+  const espera = await tentar([[chaveConta, LIMITE_CONTA], [`ip:${ipDoPedido(c)}`, LIMITE_IP]]);
   if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
   const result = await loginOwnerPin(c, tenant, String(body?.pin ?? ""));
-  if (!result.ok) {
-    await registrarTentativa(chaves[0], LIMITE_CONTA);
-    await registrarTentativa(chaves[1], LIMITE_IP);
-    return c.json({ error: result.error }, 401);
-  }
-  await limparTentativas(chaves[0]);
+  if (!result.ok) return c.json({ error: result.error }, 401);
+  await limparTentativas(chaveConta);
   return c.json({ ok: true, token: result.token, tenant });
+});
+
+/**
+ * Troca do PIN pelo síndico, com o PIN atual. O segredo do token do
+ * condomínio é trocado: todo token anterior deixa de valer (quem plantou
+ * ou descobriu o PIN antigo sai), e a resposta traz um token novo.
+ */
+ownerRoutes.post("/api/owner/pin", async (c) => {
+  const owner = await requireOwnerStrict(c as never);
+  if (!owner) return c.json({ error: "Login necessário." }, 401);
+  if (nivelDoPapel(owner.papel) !== "dono") return c.json({ error: "Só o síndico troca o PIN." }, 403);
+  const tenant = owner.tenant;
+  const body = await c.req.json().catch(() => null) as { pin_atual?: string; pin_novo?: string } | null;
+  const novo = String(body?.pin_novo ?? "");
+  if (!isValidPin(novo)) return c.json({ error: "PIN inválido. Use de 4 a 8 dígitos." }, 400);
+  const row = await get<{ pin_hash: string }>("SELECT pin_hash FROM owner_auth WHERE tenant_id = ?", [tenant]);
+  if (!row?.pin_hash) return c.json({ error: "Este condomínio ainda não tem PIN. Crie o PIN primeiro." }, 400);
+  const chaveConta = `pin:${tenant}`;
+  const espera = await tentar([[chaveConta, LIMITE_CONTA], [`ip:${ipDoPedido(c)}`, LIMITE_IP]]);
+  if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
+  if (!(await verifyPin(String(body?.pin_atual ?? ""), row.pin_hash))) {
+    return c.json({ error: "PIN atual incorreto." }, 401);
+  }
+  await limparTentativas(chaveConta);
+  await run("UPDATE owner_auth SET pin_hash = ?, updated_at = datetime('now') WHERE tenant_id = ?", [await hashPin(novo), tenant]);
+  await trocarSegredoDoToken(tenant);
+  const segredo = await get<{ jwt_secret: string }>("SELECT jwt_secret FROM owner_auth WHERE tenant_id = ?", [tenant]);
+  const token = owner.contaId
+    ? await assinarTokenConta(tenant, owner.contaId)
+    : await signOwnerToken(segredo!.jwt_secret, tenant, 24 * 60 * 60);
+  return c.json({ ok: true, token });
 });
 
 ownerRoutes.get("/api/owner/status", async (c) => {
@@ -87,7 +125,7 @@ ownerRoutes.get("/api/owner/status", async (c) => {
 ownerRoutes.get("/api/owner/me", async (c) => {
   const owner = await requireOwnerStrict(c);
   if (!owner) return c.json({ error: "Login necessário." }, 401);
-  return c.json({ tenant: owner.tenant, iss: owner.iss ?? null });
+  return c.json({ tenant: owner.tenant, iss: owner.iss ?? null, papel: owner.papel });
 });
 
 ownerRoutes.get("/api/owner/resumo", async (c) => {
@@ -96,6 +134,9 @@ ownerRoutes.get("/api/owner/resumo", async (c) => {
   const tenant = tenantId(c);
   const data = c.req.query("data") ?? todayISO();
   const resumo = await resumoDoDia(tenant, data);
+  // Porteiro e zelador veem as reservas e os chamados do dia, não o caixa.
+  const owner = await requireOwner(c);
+  if (owner && nivelDoPapel(owner.papel) === "operacao") resumo.caixa = 0;
   const settings = await getSettings(tenant);
   return c.json({ ...resumo, shopName: await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined) });
 });
@@ -185,7 +226,7 @@ ownerRoutes.post("/api/owner/reservas", async (c) => {
     },
     (c.env ?? {}) as Record<string, unknown>,
   );
-  if (!result.ok) return c.json({ error: result.error }, result.error?.includes("já está reservado") ? 409 : 400);
+  if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
   return c.json({ ok: true, identifier: result.identifier, reservaId: result.reservaId }, 201);
 });
 
@@ -557,8 +598,7 @@ ownerRoutes.post("/api/owner/equipe", async (c) => {
   const email = String(body?.email ?? "").trim().toLowerCase();
   const nome = String(body?.nome ?? "").trim();
   const senha = String(body?.senha ?? "");
-  const papeis = ["sindico", "subsindico", "zelador", "porteiro", "administradora"];
-  const papel = papeis.includes(String(body?.papel ?? "")) ? String(body?.papel) : "zelador";
+  const papel = (PAPEIS as readonly string[]).includes(String(body?.papel ?? "")) ? String(body?.papel) : "zelador";
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return c.json({ error: "E-mail inválido." }, 400);
   if (nome.length < 2) return c.json({ error: "Informe o nome." }, 400);
   if (senha.length < 6) return c.json({ error: "A senha precisa de pelo menos 6 caracteres." }, 400);
@@ -569,4 +609,21 @@ ownerRoutes.post("/api/owner/equipe", async (c) => {
     [tenant, email, nome, await hashPin(senha), papel],
   );
   return c.json({ ok: true }, 201);
+});
+
+/**
+ * Tira uma pessoa da equipe. O token dela deixa de valer no mesmo instante
+ * (a guarda relê a conta a cada pedido). Ninguém remove a própria conta,
+ * para o condomínio nunca ficar sem quem o administre.
+ */
+ownerRoutes.delete("/api/owner/equipe/:id", async (c) => {
+  const owner = await requireOwnerStrict(c as never);
+  if (!owner) return c.json({ error: "Login necessário." }, 401);
+  const tenant = owner.tenant;
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: "Pessoa não encontrada." }, 404);
+  if (owner.contaId === id) return c.json({ error: "Você não pode remover a própria conta." }, 400);
+  const res = await run("DELETE FROM tenant_contas WHERE id = ? AND tenant_id = ?", [id, tenant]);
+  if (!res.changes) return c.json({ error: "Pessoa não encontrada." }, 404);
+  return c.json({ ok: true });
 });

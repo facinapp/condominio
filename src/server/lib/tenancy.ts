@@ -62,6 +62,17 @@ export function slugifyTenant(nome: string): string {
   return slug;
 }
 
+/**
+ * Endereços que nenhum condomínio pode ter: o piloto e nomes que parecem
+ * do próprio facin (painel, suporte, api...), para ninguém se passar pelo
+ * serviço num link /p/<slug>.
+ */
+const SLUGS_RESERVADOS = new Set([
+  "default", "api", "admin", "administrador", "painel", "suporte", "ajuda", "facin",
+  "login", "entrar", "cadastro", "comecar", "privacidade", "termos", "p", "www",
+  "app", "static", "assets", "thelinkpays", "pagamento", "pix", "sindico",
+]);
+
 export function isValidTenantSlug(slug: string): boolean {
-  return TENANT_RE.test(slug ?? "") && slug !== "default";
+  return TENANT_RE.test(slug ?? "") && !SLUGS_RESERVADOS.has(slug);
 }

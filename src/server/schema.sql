@@ -220,3 +220,10 @@ CREATE TABLE IF NOT EXISTS tentativas_login (
   janela_inicio INTEGER NOT NULL DEFAULT 0,
   bloqueado_ate INTEGER NOT NULL DEFAULT 0
 );
+-- Endereços antigos de quem já trocou (POST /api/auth/slug). Ficam
+-- reservados: ninguém cadastra o endereço velho de outro condomínio.
+CREATE TABLE IF NOT EXISTS slugs_antigos (
+  slug TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  trocado_em TEXT DEFAULT (datetime('now'))
+);

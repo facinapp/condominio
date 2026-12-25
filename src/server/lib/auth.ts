@@ -22,6 +22,14 @@ import { tenantId, DEFAULT_TENANT } from "./tenancy.ts";
 export interface OwnerClaims {
   tenant: string;
   iss?: string;
+  /**
+   * Papel de quem entrou. `sindico` é o dono (PIN do condomínio ou conta
+   * com papel síndico). Os outros papéis da equipe só alcançam as rotas de
+   * `podeAcessar` (lib/papeis.ts).
+   */
+  papel: string;
+  /** Conta da equipe (tenant_contas.id) quando o login foi por e-mail/Google. */
+  contaId?: number;
 }
 
 export { isValidPin };
@@ -104,9 +112,70 @@ type GuardContext = {
   req?: { header?: (name: string) => string | undefined };
 };
 
+function b64url(texto: string): string {
+  const bytes = new TextEncoder().encode(texto);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function lerPayload(token: string): Record<string, unknown> | null {
+  try {
+    const parte = token.split(".")[1] ?? "";
+    const pad = parte.replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(pad + "=".repeat((4 - (pad.length % 4)) % 4));
+    const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function assinarHmac(secret: string, dados: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(dados)));
+  let bin = "";
+  for (const b of sig) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 /**
- * Valida o token do síndico de um pedido. Devolve os claims ou null.
- * Só o Bearer assinado com o segredo do condomínio do pedido passa.
+ * Token de uma CONTA (e-mail/senha ou Google), síndico ou equipe. Mesmo
+ * formato e mesmo segredo do token do PIN (core/cripto.ts confere a
+ * assinatura, o tenant e a validade), com `sub: "conta"` e o id da conta.
+ * A guarda relê a conta a cada pedido: conta removida ou papel trocado vale
+ * na hora, sem esperar o token vencer.
+ */
+export async function assinarTokenConta(tenant: string, contaId: number, segundos = 24 * 60 * 60): Promise<string> {
+  const row = await getOwnerAuth(tenant);
+  if (!row?.jwt_secret) throw new Error("condomínio sem segredo de token");
+  const header = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = b64url(JSON.stringify({
+    sub: "conta", tenant, conta: contaId, exp: Math.floor(Date.now() / 1000) + segundos,
+  }));
+  return `${header}.${payload}.${await assinarHmac(row.jwt_secret, `${header}.${payload}`)}`;
+}
+
+/**
+ * Troca o segredo que assina os tokens do condomínio: todos os tokens
+ * emitidos antes (PIN, contas, equipe) deixam de valer. Usado depois de
+ * trocar senha ou PIN.
+ */
+export async function trocarSegredoDoToken(tenant: string): Promise<void> {
+  await run(
+    "UPDATE owner_auth SET jwt_secret = ?, updated_at = datetime('now') WHERE tenant_id = ?",
+    [generateJwtSecret(), tenant],
+  );
+}
+
+/**
+ * Valida o token de um pedido. Devolve os claims ou null.
+ * Só o Bearer assinado com o segredo do condomínio do pedido passa. Token
+ * do PIN (`sub: "owner"`) é o síndico; token de conta traz o papel atual
+ * da conta no banco, e conta que não existe mais (ou é de outro
+ * condomínio) não entra.
  */
 export async function verifyOwner(c: GuardContext): Promise<OwnerClaims | null> {
   const tenant = tenantId(c);
@@ -116,7 +185,16 @@ export async function verifyOwner(c: GuardContext): Promise<OwnerClaims | null> 
   const row = await getOwnerAuth(tenant);
   if (!row?.jwt_secret) return null;
   if (!(await verifyOwnerToken(token, row.jwt_secret, tenant))) return null;
-  return { tenant, iss: "facin" };
+  const payload = lerPayload(token);
+  if (payload?.sub === "owner") return { tenant, iss: "facin", papel: "sindico" };
+  if (payload?.sub !== "conta") return null;
+  const contaId = Number(payload.conta);
+  if (!Number.isInteger(contaId) || contaId <= 0) return null;
+  const conta = await get<{ papel: string }>(
+    "SELECT papel FROM tenant_contas WHERE id = ? AND tenant_id = ?", [contaId, tenant],
+  ).catch(() => null);
+  if (!conta) return null;
+  return { tenant, iss: "facin", papel: conta.papel || "sindico", contaId };
 }
 
 /** Guarda de rota do síndico: sem login válido, null (a rota responde 401). */

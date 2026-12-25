@@ -3,6 +3,7 @@ import { bindDatabase, d1Database, type Database } from "./db.ts";
 import { ensureSeeded } from "./seed.ts";
 import { resolveTenantId } from "./lib/tenancy.ts";
 import { requireOwner, requireOwnerStrict } from "./lib/auth.ts";
+import { podeAcessar } from "./lib/papeis.ts";
 import { publicRoutes } from "./routes/public.ts";
 import { ownerRoutes } from "./routes/owner.ts";
 import { authRoutes } from "./routes/auth.ts";
@@ -64,21 +65,22 @@ export function createApp(): Hono<Env> {
   // Guarda do síndico: TUDO em /api/* exige o token do condomínio do
   // pedido, EXCETO as rotas públicas, o status e as entradas de
   // login/cadastro (e o suporte, que tem segredo próprio). Não há modo
-  // aberto nem Cloudflare Access: sem token válido, 401.
+  // aberto nem Cloudflare Access: sem token válido, 401. Quem é da equipe
+  // (porteiro, zelador, subsíndico...) só passa nas rotas do papel dele
+  // (lib/papeis.ts); o resto é 403.
   app.use("/api/*", async (c, next) => {
     const path: string = c.req.path || "";
     if (path.startsWith("/api/public/") || ABERTO.includes(path)) {
       await next();
       return;
     }
-    if (path.startsWith("/api/owner/")) {
-      const owner = await requireOwnerStrict(c as never);
-      if (!owner) return c.json({ error: "Login necessário." }, 401);
-      await next();
-      return;
-    }
-    const owner = await requireOwner(c as never);
+    const owner = path.startsWith("/api/owner/")
+      ? await requireOwnerStrict(c as never)
+      : await requireOwner(c as never);
     if (!owner) return c.json({ error: "Login necessário." }, 401);
+    if (!podeAcessar(owner.papel, c.req.method, path)) {
+      return c.json({ error: "Seu acesso não inclui esta parte do painel. Fale com o síndico." }, 403);
+    }
     await next();
   });
 

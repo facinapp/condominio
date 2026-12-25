@@ -89,6 +89,13 @@ export async function getSettings(tenant: string): Promise<Settings> {
     antecedencia_minima_min: number; intervalo_min: number; horarios: string;
     lembrete_janelas: string; pix_chave: string; pix_nome: string; pix_cidade: string;
   }>("SELECT nome, whatsapp, endereco, antecedencia_minima_min, intervalo_min, horarios, lembrete_janelas, pix_chave, pix_nome, pix_cidade FROM configuracoes WHERE tenant_id = ?", [tenant])
+    // Banco sem a migração 0002 (sem as colunas do Pix): lê o resto em vez
+    // de cair nos padrões e "zerar" WhatsApp, endereço e horários na tela.
+    .catch(() => get<{
+      nome: string; whatsapp: string; endereco: string;
+      antecedencia_minima_min: number; intervalo_min: number; horarios: string;
+      lembrete_janelas: string; pix_chave: string; pix_nome: string; pix_cidade: string;
+    }>("SELECT nome, whatsapp, endereco, antecedencia_minima_min, intervalo_min, horarios, lembrete_janelas, '' as pix_chave, '' as pix_nome, '' as pix_cidade FROM configuracoes WHERE tenant_id = ?", [tenant]))
     .catch(() => null);
   const nomeCondo = await nomeDoTenant(tenant);
   if (!row) return { ...defaultSettings(), nome: nomeCondo };

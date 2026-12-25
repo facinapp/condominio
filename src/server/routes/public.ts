@@ -5,16 +5,27 @@
  * Nada aqui devolve dado de morador (nome, telefone, unidade, observações)
  * nem a lista de moradores: a resposta da reserva traz só área, data, hora,
  * status e taxa. O telefone de quem já é morador não altera o cadastro dele.
+ *
+ * Condomínio que não existe (sem linha em `tenants`, fora o piloto
+ * `default`) responde 404 antes de qualquer coisa: não cria linha de plano
+ * nem morador. Reserva e chamado têm limite por IP e condomínio
+ * (LIMITE_PUBLICO, 10 por hora), contado antes de criar.
+ * Não existe consulta, cancelamento nem remarcação pública por código ou
+ * telefone.
  */
 import { Hono } from "hono";
 import { get, query } from "../db.ts";
+import { tenantId, DEFAULT_TENANT } from "../lib/tenancy.ts";
+import { LIMITE_PUBLICO, ipDoPedido, tentar, devolverTentativa, mensagemBloqueio } from "../core/limite.ts";
 
-/** Só condomínio cadastrado recebe reserva ou chamado pela página pública. */
+/** Só condomínio cadastrado (ou o piloto) tem página pública. */
 async function condominioExiste(tenant: string): Promise<boolean> {
+  if (tenant === DEFAULT_TENANT) return true;
   const row = await get<{ tenant_id: string }>("SELECT tenant_id FROM tenants WHERE tenant_id = ?", [tenant]).catch(() => null);
   return row !== null;
 }
-import { tenantId } from "../lib/tenancy.ts";
+
+const NAO_ENCONTRADO = { error: "Condomínio não encontrado." };
 import { getSettings, horarioDoDia, nomeDaLoja, pixDaLoja } from "../lib/settings.ts";
 import { createReserva } from "../lib/create-booking.ts";
 import { getReservaByIdentifier, hasConflict } from "../lib/bookings.ts";
@@ -29,6 +40,7 @@ export const publicRoutes = new Hono();
 publicRoutes.get("/api/public/loja", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
   const settings = await getSettings(tenant);
   const env = c.env as Record<string, unknown> | undefined;
   const shopName = await nomeDaLoja(tenant, settings, env);
@@ -48,6 +60,7 @@ publicRoutes.get("/api/public/loja", async (c) => {
 publicRoutes.get("/api/public/areas", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
   const rows = await query(
     "SELECT id, name, description, taxa, duration_min FROM areas_comuns WHERE tenant_id = ? AND ativo = 1 ORDER BY name",
     [tenant],
@@ -58,6 +71,7 @@ publicRoutes.get("/api/public/areas", async (c) => {
 publicRoutes.get("/api/public/avisos", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
   const rows = await query<{ id: number; titulo: string; texto: string; data: string; fixado: number; created_at?: string }>(
     `SELECT id, titulo, texto, data, fixado, created_at FROM avisos
      WHERE tenant_id = ? ORDER BY fixado DESC, data DESC, id DESC`,
@@ -86,6 +100,7 @@ publicRoutes.get("/api/public/categorias", async (c) => {
 publicRoutes.get("/api/public/disponibilidade", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
   const areaId = Number(c.req.query("area_id") ?? 0);
   const data = c.req.query("data") ?? "";
   if (!Number.isInteger(areaId) || areaId <= 0) return c.json({ error: "Escolha a área comum." }, 400);
@@ -120,7 +135,10 @@ publicRoutes.get("/api/public/disponibilidade", async (c) => {
 publicRoutes.post("/api/public/reservas", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
-  if (!(await condominioExiste(tenant))) return c.json({ error: "Condomínio não encontrado." }, 404);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
+  const chave = `pub:${tenant}:${ipDoPedido(c)}`;
+  const espera = await tentar([[chave, LIMITE_PUBLICO]]);
+  if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
   const body = await c.req.json().catch(() => null) as {
     nome?: string; telefone?: string; bloco?: string; apartamento?: string;
     area_id?: number; data?: string; hora?: string; observacoes?: string;
@@ -141,7 +159,11 @@ publicRoutes.post("/api/public/reservas", async (c) => {
     },
     (c.env ?? {}) as Record<string, unknown>,
   );
-  if (!result.ok) return c.json({ error: result.error }, result.error?.includes("já está reservado") ? 409 : 400);
+  if (!result.ok) {
+    // Dado digitado errado não gasta a vez; horário ocupado e limite do plano gastam.
+    if ((result.status ?? 400) === 400) await devolverTentativa(chave);
+    return c.json({ error: result.error }, result.status ?? 400);
+  }
   const settings = await getSettings(tenant);
   const shopName = await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined);
   const apt = await carregarReservaFila(tenant, result.reservaId!);
@@ -172,7 +194,10 @@ publicRoutes.post("/api/public/reservas", async (c) => {
 publicRoutes.post("/api/public/chamados", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
-  if (!(await condominioExiste(tenant))) return c.json({ error: "Condomínio não encontrado." }, 404);
+  if (!(await condominioExiste(tenant))) return c.json(NAO_ENCONTRADO, 404);
+  const chave = `pub:${tenant}:${ipDoPedido(c)}`;
+  const espera = await tentar([[chave, LIMITE_PUBLICO]]);
+  if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
   const body = await c.req.json().catch(() => null) as {
     nome?: string; telefone?: string; bloco?: string; apartamento?: string;
     categoria?: string; descricao?: string;
@@ -188,7 +213,10 @@ publicRoutes.post("/api/public/chamados", async (c) => {
     descricao: body.descricao ?? "",
     origem: "publico",
   });
-  if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
+  if (!result.ok) {
+    if ((result.status ?? 400) === 400) await devolverTentativa(chave);
+    return c.json({ error: result.error }, result.status ?? 400);
+  }
   return c.json({ ok: true, identifier: result.identifier, chamadoId: result.chamadoId }, 201);
 });
 

@@ -9,6 +9,11 @@
  *
  * Pela página pública, o telefone de um morador já cadastrado NÃO muda o
  * nome nem a unidade dele: só o síndico altera o cadastro.
+ *
+ * Unidade nova (bloco + apartamento que ainda não existe) passa pelo limite
+ * de unidades do plano (`podeNovaUnidade`), igual ao cadastro de morador e
+ * ao chamado: nem a página pública nem o "Nova reserva" do painel criam
+ * unidade além do teto.
  */
 import { get, run } from "../db.ts";
 import { digitsOnly, isValidDateBR, isValidTimeBR, isValidPhoneBR, minutesToTime } from "../../shared/format.ts";
@@ -16,6 +21,7 @@ import { nextReservaIdentifier } from "./identifiers.ts";
 import { getSettings, horarioDoDia, nomeDaLoja, pixDaLoja } from "./settings.ts";
 import { hasConflict } from "./bookings.ts";
 import { buildPixPayload } from "../core/pix.ts";
+import { podeNovaUnidade } from "./plg.ts";
 
 export interface CreateReservaInput {
   tenant: string;
@@ -33,6 +39,8 @@ export interface CreateReservaInput {
 export interface CreateReservaResult {
   ok: boolean;
   error?: string;
+  /** Status HTTP do erro: 400 dado inválido, 403 limite do plano, 409 horário ocupado. */
+  status?: 400 | 403 | 409;
   reservaId?: number;
   identifier?: string;
   moradorId?: number;
@@ -129,7 +137,17 @@ export async function createReserva(
   }
 
   if (await hasConflict(tenant, area.id, input.data, input.hora, endTime)) {
-    return { ok: false, error: "Este horário já está reservado nesta área." };
+    return { ok: false, error: "Este horário já está reservado nesta área.", status: 409 };
+  }
+
+  // Unidade nova conta no limite do plano. Pela página pública, o telefone
+  // de um morador já cadastrado não cria unidade (fica a dele).
+  const jaMorador = await get<{ id: number }>(
+    "SELECT id FROM moradores WHERE tenant_id = ? AND phone = ?", [tenant, telefone],
+  );
+  if (!jaMorador || input.origem === "painel") {
+    const unidade = await podeNovaUnidade(tenant, bloco, apartamento, now);
+    if (!unidade.ok) return { ok: false, error: unidade.error, status: 403 };
   }
 
   const moradorId = await findOrCreateMorador(tenant, nome, telefone, bloco, apartamento, input.origem === "painel");

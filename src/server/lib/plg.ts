@@ -339,6 +339,13 @@ export async function painelPlano(tenant: string, agora: Date = new Date()) {
   };
 }
 
+/**
+ * Ativação manual pelo suporte. Só `pago` e `gratis` mudam a origem para
+ * 'manual'; as faixas de unidades e pessoas extras não mexem na origem, para
+ * um plano pago pelo thelinkpays continuar voltando ao grátis quando a
+ * assinatura for cancelada (lib/thelinkpays.ts só rebaixa origem
+ * 'thelinkpays').
+ */
 export async function registrarPlanoManual(
   tenant: string,
   acao: string,
@@ -363,7 +370,7 @@ export async function registrarPlanoManual(
   }
   if (acao === "faixa_unidades") {
     await run(
-      `UPDATE tenant_plano SET faixas_unidades = faixas_unidades + 1, origem = 'manual', updated_at = datetime('now') WHERE tenant_id = ?`,
+      `UPDATE tenant_plano SET faixas_unidades = faixas_unidades + 1, updated_at = datetime('now') WHERE tenant_id = ?`,
       [tenant],
     );
     return { ok: true };
@@ -372,7 +379,7 @@ export async function registrarPlanoManual(
     await run(
       `UPDATE tenant_plano
        SET faixas_unidades = CASE WHEN faixas_unidades > 0 THEN faixas_unidades - 1 ELSE 0 END,
-           origem = 'manual', updated_at = datetime('now')
+           updated_at = datetime('now')
        WHERE tenant_id = ?`,
       [tenant],
     );
@@ -380,7 +387,7 @@ export async function registrarPlanoManual(
   }
   if (acao === "usuario_extra") {
     await run(
-      `UPDATE tenant_plano SET usuarios_extras = usuarios_extras + 1, origem = 'manual', updated_at = datetime('now') WHERE tenant_id = ?`,
+      `UPDATE tenant_plano SET usuarios_extras = usuarios_extras + 1, updated_at = datetime('now') WHERE tenant_id = ?`,
       [tenant],
     );
     return { ok: true };
@@ -389,7 +396,7 @@ export async function registrarPlanoManual(
     await run(
       `UPDATE tenant_plano
        SET usuarios_extras = CASE WHEN usuarios_extras > 0 THEN usuarios_extras - 1 ELSE 0 END,
-           origem = 'manual', updated_at = datetime('now')
+           updated_at = datetime('now')
        WHERE tenant_id = ?`,
       [tenant],
     );
