@@ -11,7 +11,7 @@ import { digitsOnly, isValidDateBR, isValidTimeBR, isValidPhoneBR, minutesToTime
 import { nextReservaIdentifier } from "./identifiers.ts";
 import { getSettings, horarioDoDia } from "./settings.ts";
 import { hasConflict } from "./bookings.ts";
-import { buildPixPayload } from "./pix.ts";
+import { buildPixPayload } from "../core/pix.ts";
 
 export interface CreateReservaInput {
   tenant: string;

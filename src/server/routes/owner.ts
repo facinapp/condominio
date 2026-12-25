@@ -19,7 +19,7 @@ import {
 } from "../lib/lembretes.ts";
 import { ensureSeeded } from "../seed.ts";
 import { contarChamadoResolvido, painelPlano, registrarPlanoManual, podeNovaUnidade, podeNovaArea, podeNovaPessoaPainel, relatorioPeriodo, caixaPeriodo, recursoPago, MSG_RECURSO_PAGO } from "../lib/plg.ts";
-import { hashPin } from "../lib/owner-crypto.ts";
+import { hashPin } from "../core/cripto.ts";
 import { waMeLink, chamadoRetornoMessage } from "../../shared/mensagens.ts";
 
 export const ownerRoutes = new Hono();
