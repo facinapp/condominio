@@ -18,7 +18,7 @@ mensagensRoutes.get("/api/mensagens", async (c) => {
   const tenant = tenantId(c);
   const rows = await query(
     `SELECT m.*, COUNT(e.id) as envios, SUM(CASE WHEN e.status = 'enviado' THEN 1 ELSE 0 END) as enviados
-     FROM mensagens_agendadas m LEFT JOIN mensagem_envios e ON e.mensagem_id = m.id
+     FROM mensagens_agendadas m LEFT JOIN mensagem_envios e ON e.mensagem_id = m.id AND e.tenant_id = m.tenant_id
      WHERE m.tenant_id = ? GROUP BY m.id ORDER BY m.created_at DESC`,
     [tenant],
   );
@@ -37,6 +37,13 @@ mensagensRoutes.post("/api/mensagens", async (c) => {
   if (!mensagem) return c.json({ error: "Escreva a mensagem." }, 400);
   const enviarApos = String(body?.enviar_apos ?? "");
   const moradorId = Number(body?.morador_id ?? 0);
+  // morador_id do corpo tem de ser deste condomínio (nunca de outro).
+  if (moradorId > 0) {
+    const dono = await get<{ id: number }>(
+      "SELECT id FROM moradores WHERE id = ? AND tenant_id = ?", [moradorId, tenant],
+    );
+    if (!dono) return c.json({ error: "Morador não encontrado." }, 404);
+  }
   const res = await run(
     "INSERT INTO mensagens_agendadas (tenant_id, titulo, mensagem, tipo, enviar_apos) VALUES (?, ?, ?, 'manual', ?)",
     [tenant, titulo, mensagem, enviarApos],
@@ -70,7 +77,7 @@ mensagensRoutes.get("/api/mensagens/:id", async (c) => {
   if (!mensagem) return c.json({ error: "Mensagem não encontrada." }, 404);
   const envios = await query(
     `SELECT e.*, m.name as morador_name, m.phone as morador_phone
-     FROM mensagem_envios e LEFT JOIN moradores m ON m.id = e.morador_id
+     FROM mensagem_envios e LEFT JOIN moradores m ON m.id = e.morador_id AND m.tenant_id = e.tenant_id
      WHERE e.tenant_id = ? AND e.mensagem_id = ? ORDER BY m.name`,
     [tenant, Number(c.req.param("id"))],
   );

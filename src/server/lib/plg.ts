@@ -72,7 +72,7 @@ async function garantirPlano(tenant: string): Promise<PlanoRow> {
   );
   if (atual) return atual;
   await run(
-    "INSERT INTO tenant_plano (tenant_id, plano, origem) VALUES (?, 'gratis', 'manual')",
+    "INSERT OR IGNORE INTO tenant_plano (tenant_id, plano, origem) VALUES (?, 'gratis', 'manual')",
     [tenant],
   );
   return (await get<PlanoRow>(

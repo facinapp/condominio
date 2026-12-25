@@ -242,8 +242,13 @@ test("plg: marca aparece no grátis e some no pago", async () => {
   const { req } = await setup();
   const livre = await req("/api/public/loja");
   assert.equal(livre.body.marca, true);
-  const pago = await req("/api/owner/plano", { method: "POST", body: JSON.stringify({ acao: "pago" }) });
-  assert.equal(pago.res.status, 200);
+  // O síndico não se promove: o pago vem do thelinkpays ou do suporte.
+  const sozinho = await req("/api/owner/plano", { method: "POST", body: JSON.stringify({ acao: "pago" }) });
+  assert.equal(sozinho.res.status, 403);
+  assert.equal((await req("/api/public/loja")).body.marca, true);
+  await registrarPlanoManual("default", "pago");
+  const pago = await req("/api/owner/plano");
+  assert.equal(pago.body.plano, "pago");
   assert.equal(pago.body.origem, "manual");
   assert.ok(pago.body.ativadoEm);
   const sem = await req("/api/public/loja");

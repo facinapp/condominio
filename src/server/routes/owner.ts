@@ -1,11 +1,19 @@
 /**
  * Rotas do síndico — painel, PIN, chamados, avisos, reservas, moradores e caixa.
+ *
+ * O PIN (setup/login/status) é público por necessidade; o resto passa pela
+ * guarda do index.ts e exige o token do síndico do próprio condomínio.
+ * O login por PIN tem limite de tentativas por condomínio e por IP.
  */
 import { Hono } from "hono";
 import { get, query, run } from "../db.ts";
 import { tenantId } from "../lib/tenancy.ts";
-import { requireOwner, requireOwnerStrict, setupOwnerPin, loginOwnerPin, ownerHasPin, accessConfigured } from "../lib/auth.ts";
-import { getSettings } from "../lib/settings.ts";
+import { requireOwner, requireOwnerStrict, setupOwnerPin, loginOwnerPin, ownerHasPin, criarPinDaConta } from "../lib/auth.ts";
+import {
+  LIMITE_CONTA, LIMITE_IP, ipDoPedido, segundosBloqueado, registrarTentativa,
+  limparTentativas, mensagemBloqueio,
+} from "../core/limite.ts";
+import { getSettings, nomeDaLoja } from "../lib/settings.ts";
 import { createReserva } from "../lib/create-booking.ts";
 import {
   getReserva, listReservasForDate, caixaDoDia, resumoDoDia,
@@ -18,7 +26,7 @@ import {
   carregarReservaFila, gerarFilaReserva, gerarFilaChamadoResolvido, cancelarFilaReserva,
 } from "../lib/lembretes.ts";
 import { ensureSeeded } from "../seed.ts";
-import { contarChamadoResolvido, painelPlano, registrarPlanoManual, podeNovaUnidade, podeNovaArea, podeNovaPessoaPainel, relatorioPeriodo, caixaPeriodo, recursoPago, MSG_RECURSO_PAGO } from "../lib/plg.ts";
+import { contarChamadoResolvido, painelPlano, podeNovaUnidade, podeNovaArea, podeNovaPessoaPainel, relatorioPeriodo, caixaPeriodo, recursoPago, MSG_RECURSO_PAGO } from "../lib/plg.ts";
 import { hashPin } from "../core/cripto.ts";
 import { waMeLink, chamadoRetornoMessage } from "../../shared/mensagens.ts";
 
@@ -32,13 +40,24 @@ async function guard(c: Parameters<typeof requireOwner>[0]) {
   return (await requireOwner(c)) !== null;
 }
 
+// Sem token, o setup só cria o primeiro PIN do piloto (`default`) numa
+// instalação nova. Um condomínio cadastrado só cria o PIN já logado na conta.
 ownerRoutes.post("/api/owner/setup", async (c) => {
   const tenant = tenantId(c);
   const body = await c.req.json().catch(() => null) as { pin?: string } | null;
-  const result = await setupOwnerPin(c, tenant, String(body?.pin ?? ""));
+  const pin = String(body?.pin ?? "");
+  if (await requireOwner(c as never)) {
+    const result = await criarPinDaConta(tenant, pin);
+    if (!result.ok) return c.json({ error: result.error }, result.status ?? 400);
+    return c.json({ ok: true });
+  }
+  if (await ownerHasPin(c, tenant)) {
+    return c.json({ error: "PIN já criado para este condomínio — entre com o PIN." }, 409);
+  }
+  const result = await setupOwnerPin(c, tenant, pin);
   if (!result.ok) {
-    const status = result.error?.includes("já criado") ? 409 : 400;
-    return c.json({ error: result.error }, status);
+    if (result.status === 409) return c.json({ error: "Entre com a conta do condomínio para criar o PIN." }, 401);
+    return c.json({ error: result.error }, result.status ?? 400);
   }
   return c.json({ ok: true });
 });
@@ -46,21 +65,29 @@ ownerRoutes.post("/api/owner/setup", async (c) => {
 ownerRoutes.post("/api/owner/login", async (c) => {
   const tenant = tenantId(c);
   const body = await c.req.json().catch(() => null) as { pin?: string } | null;
+  const chaves = [`pin:${tenant}`, `ip:${ipDoPedido(c)}`];
+  const espera = await segundosBloqueado(chaves);
+  if (espera > 0) return c.json({ error: mensagemBloqueio(espera) }, 429);
   const result = await loginOwnerPin(c, tenant, String(body?.pin ?? ""));
-  if (!result.ok) return c.json({ error: result.error }, 401);
+  if (!result.ok) {
+    await registrarTentativa(chaves[0], LIMITE_CONTA);
+    await registrarTentativa(chaves[1], LIMITE_IP);
+    return c.json({ error: result.error }, 401);
+  }
+  await limparTentativas(chaves[0]);
   return c.json({ ok: true, token: result.token, tenant });
 });
 
 ownerRoutes.get("/api/owner/status", async (c) => {
   const tenant = tenantId(c);
   const hasPin = await ownerHasPin(c, tenant);
-  return c.json({ tenant, hasPin, accessConfigured: accessConfigured(c) });
+  return c.json({ tenant, hasPin });
 });
 
 ownerRoutes.get("/api/owner/me", async (c) => {
   const owner = await requireOwnerStrict(c);
   if (!owner) return c.json({ error: "Login necessário." }, 401);
-  return c.json({ tenant: owner.tenant, email: owner.email ?? null, iss: owner.iss ?? null });
+  return c.json({ tenant: owner.tenant, iss: owner.iss ?? null });
 });
 
 ownerRoutes.get("/api/owner/resumo", async (c) => {
@@ -70,7 +97,7 @@ ownerRoutes.get("/api/owner/resumo", async (c) => {
   const data = c.req.query("data") ?? todayISO();
   const resumo = await resumoDoDia(tenant, data);
   const settings = await getSettings(tenant);
-  return c.json({ ...resumo, shopName: settings.nome || (c.env?.FACIN_SHOP_NAME as string) || "Condomínio Piloto" });
+  return c.json({ ...resumo, shopName: await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined) });
 });
 
 ownerRoutes.get("/api/owner/caixa", async (c) => {
@@ -118,8 +145,8 @@ ownerRoutes.get("/api/owner/reservas", async (c) => {
               m.bloco as morador_bloco, m.apartamento as morador_apartamento,
               a.name as area_name
        FROM reservas r
-       LEFT JOIN moradores m ON m.id = r.morador_id
-       LEFT JOIN areas_comuns a ON a.id = r.area_id
+       LEFT JOIN moradores m ON m.id = r.morador_id AND m.tenant_id = r.tenant_id
+       LEFT JOIN areas_comuns a ON a.id = r.area_id AND a.tenant_id = r.tenant_id
        WHERE r.tenant_id = ? ORDER BY r.scheduled_date DESC, r.start_time DESC LIMIT 200`,
       [tenant],
     );
@@ -183,7 +210,7 @@ ownerRoutes.patch("/api/owner/reservas/:id/status", async (c) => {
     [to, id, tenant],
   );
   const settings = await getSettings(tenant);
-  const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio Piloto";
+  const shopName = await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined);
   if (to === "aprovada") {
     const apt = await carregarReservaFila(tenant, id);
     if (apt) await gerarFilaReserva(tenant, shopName, { ...apt, status: "aprovada" }, settings.lembrete_janelas);
@@ -268,7 +295,7 @@ ownerRoutes.patch("/api/owner/chamados/:id/status", async (c) => {
   if (to === "resolvido") {
     await contarChamadoResolvido(tenant, id);
     const settings = await getSettings(tenant);
-    const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio Piloto";
+    const shopName = await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined);
     const morador = await get<{ name: string; phone: string; nao_receber_whatsapp: number }>(
       "SELECT name, phone, COALESCE(nao_receber_whatsapp, 0) as nao_receber_whatsapp FROM moradores WHERE id = ? AND tenant_id = ?",
       [chamado.morador_id, tenant],
@@ -447,14 +474,9 @@ ownerRoutes.get("/api/owner/plano", async (c) => {
   return c.json(await painelPlano(tenantId(c)));
 });
 
-ownerRoutes.post("/api/owner/plano", async (c) => {
-  if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
-  const body = await c.req.json().catch(() => null) as { acao?: string } | null;
-  const acao = String(body?.acao ?? "");
-  const result = await registrarPlanoManual(tenantId(c), acao);
-  if (!result.ok) return c.json({ error: result.error }, 400);
-  return c.json({ ok: true, ...(await painelPlano(tenantId(c))) });
-});
+// POST /api/owner/plano não existe mais: o plano pago (e as faixas de
+// unidades e pessoas extras) vem do thelinkpays ou do suporte
+// (/api/suporte/plano, routes/thelinkpays.ts). O síndico nunca se promove.
 
 ownerRoutes.get("/api/owner/relatorio", async (c) => {
   if (!(await guard(c))) return c.json({ error: "Login necessário." }, 401);
@@ -494,7 +516,7 @@ ownerRoutes.post("/api/owner/chamados/:id/retorno", async (c) => {
     return c.json({ error: "Este morador pediu para não receber WhatsApp." }, 400);
   }
   const settings = await getSettings(tenant);
-  const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio";
+  const shopName = await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined);
   const categoria = CATEGORIA_LABELS[chamado.categoria as Categoria] ?? chamado.categoria;
   const mensagem = chamadoRetornoMessage({
     shopName,

@@ -23,6 +23,10 @@ export interface Settings {
   intervalo_min: number;
   horarios: Horarios;
   lembrete_janelas: number[];
+  /** Pix do próprio condomínio (taxa de reserva). Sem chave, não há Pix. */
+  pix_chave: string;
+  pix_nome: string;
+  pix_cidade: string;
 }
 
 export const DIAS_SEMANA = [
@@ -48,6 +52,9 @@ export function defaultSettings(): Settings {
     intervalo_min: 60,
     horarios: defaultHorarios(),
     lembrete_janelas: [1440, 120],
+    pix_chave: "",
+    pix_nome: "",
+    pix_cidade: "",
   };
 }
 
@@ -80,8 +87,8 @@ export async function getSettings(tenant: string): Promise<Settings> {
   const row = await get<{
     nome: string; whatsapp: string; endereco: string;
     antecedencia_minima_min: number; intervalo_min: number; horarios: string;
-    lembrete_janelas: string;
-  }>("SELECT nome, whatsapp, endereco, antecedencia_minima_min, intervalo_min, horarios, lembrete_janelas FROM configuracoes WHERE tenant_id = ?", [tenant])
+    lembrete_janelas: string; pix_chave: string; pix_nome: string; pix_cidade: string;
+  }>("SELECT nome, whatsapp, endereco, antecedencia_minima_min, intervalo_min, horarios, lembrete_janelas, pix_chave, pix_nome, pix_cidade FROM configuracoes WHERE tenant_id = ?", [tenant])
     .catch(() => null);
   const nomeCondo = await nomeDoTenant(tenant);
   if (!row) return { ...defaultSettings(), nome: nomeCondo };
@@ -97,6 +104,9 @@ export async function getSettings(tenant: string): Promise<Settings> {
     intervalo_min: Number.isFinite(row.intervalo_min) ? row.intervalo_min : base.intervalo_min,
     horarios: parsed ?? base.horarios,
     lembrete_janelas: janelas ?? base.lembrete_janelas,
+    pix_chave: row.pix_chave ?? "",
+    pix_nome: row.pix_nome ?? "",
+    pix_cidade: row.pix_cidade ?? "",
   };
 }
 
@@ -118,16 +128,18 @@ function safeJson(text: string): unknown {
 
 export async function saveSettings(tenant: string, settings: Settings): Promise<void> {
   await run(
-    `INSERT INTO configuracoes (tenant_id, nome, whatsapp, endereco, antecedencia_minima_min, intervalo_min, horarios, lembrete_janelas, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    `INSERT INTO configuracoes (tenant_id, nome, whatsapp, endereco, antecedencia_minima_min, intervalo_min, horarios, lembrete_janelas, pix_chave, pix_nome, pix_cidade, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(tenant_id) DO UPDATE SET
        nome = excluded.nome, whatsapp = excluded.whatsapp, endereco = excluded.endereco,
        antecedencia_minima_min = excluded.antecedencia_minima_min,
        intervalo_min = excluded.intervalo_min, horarios = excluded.horarios,
-       lembrete_janelas = excluded.lembrete_janelas, updated_at = datetime('now')`,
+       lembrete_janelas = excluded.lembrete_janelas,
+       pix_chave = excluded.pix_chave, pix_nome = excluded.pix_nome, pix_cidade = excluded.pix_cidade,
+       updated_at = datetime('now')`,
     [tenant, settings.nome, settings.whatsapp, settings.endereco,
      settings.antecedencia_minima_min, settings.intervalo_min, JSON.stringify(settings.horarios),
-     JSON.stringify(settings.lembrete_janelas)],
+     JSON.stringify(settings.lembrete_janelas), settings.pix_chave, settings.pix_nome, settings.pix_cidade],
   );
 }
 
@@ -141,3 +153,41 @@ export function horarioDoDia(settings: Settings, dateISO: string): DiaHorario | 
   if (!dia || !dia.aberto) return null;
   return dia;
 }
+
+/**
+ * Nome do condomínio nas mensagens e telas: o das configurações (ou do
+ * cadastro). FACIN_SHOP_NAME do Worker só vale para o tenant piloto
+ * (`default`): num condomínio cadastrado, o morador veria o nome de outro.
+ */
+export async function nomeDaLoja(
+  tenant: string, settings: Settings, env: Record<string, unknown> | undefined,
+): Promise<string> {
+  if (settings.nome) return settings.nome;
+  if (tenant === "default") {
+    return (typeof env?.FACIN_SHOP_NAME === "string" && env.FACIN_SHOP_NAME) || "Condomínio Piloto";
+  }
+  return "Seu condomínio";
+}
+
+/**
+ * Pix do condomínio: o das configurações. As variáveis FACIN_PIX_* do Worker
+ * só valem para o tenant piloto (`default`), nunca para um condomínio
+ * cadastrado: o morador dele pagaria a taxa no Pix de outra pessoa.
+ */
+export function pixDaLoja(
+  settings: Settings, tenant: string, env: Record<string, unknown> | undefined, nomeLoja: string,
+): { chave: string; nome: string; cidade: string } | null {
+  if (settings.pix_chave) {
+    return { chave: settings.pix_chave, nome: settings.pix_nome || nomeLoja, cidade: settings.pix_cidade || "BRASIL" };
+  }
+  if (tenant === "default" && typeof env?.FACIN_PIX_CHAVE === "string" && env.FACIN_PIX_CHAVE) {
+    return {
+      chave: env.FACIN_PIX_CHAVE,
+      nome: (typeof env.FACIN_PIX_NOME === "string" && env.FACIN_PIX_NOME) || nomeLoja,
+      cidade: (typeof env.FACIN_PIX_CIDADE === "string" && env.FACIN_PIX_CIDADE) || "BRASIL",
+    };
+  }
+  return null;
+}
+
+export { chavePixValida } from "../core/pix.ts";

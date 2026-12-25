@@ -54,8 +54,8 @@ const RESERVA_SELECT = `
          m.bloco as morador_bloco, m.apartamento as morador_apartamento,
          a.name as area_name
   FROM reservas r
-  LEFT JOIN moradores m ON m.id = r.morador_id
-  LEFT JOIN areas_comuns a ON a.id = r.area_id
+  LEFT JOIN moradores m ON m.id = r.morador_id AND m.tenant_id = r.tenant_id
+  LEFT JOIN areas_comuns a ON a.id = r.area_id AND a.tenant_id = r.tenant_id
 `;
 
 export async function getReserva(tenant: string, id: number): Promise<ReservaRow | null> {

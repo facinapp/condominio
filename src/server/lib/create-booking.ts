@@ -3,13 +3,17 @@
  *
  * Valida: nome, telefone com DDD, bloco, apartamento, área, data e hora.
  * Resolve o morador pelo telefone (cria quando não existe). Bloqueia
- * horário duplicado na mesma área. Taxa via Pix quando a área tem taxa
- * e FACIN_PIX_CHAVE está configurada.
+ * horário duplicado na mesma área. Taxa via Pix quando a área tem taxa e o
+ * condomínio cadastrou a própria chave Pix em Ajustes (FACIN_PIX_* do Worker
+ * só vale para o tenant piloto `default`).
+ *
+ * Pela página pública, o telefone de um morador já cadastrado NÃO muda o
+ * nome nem a unidade dele: só o síndico altera o cadastro.
  */
 import { get, run } from "../db.ts";
 import { digitsOnly, isValidDateBR, isValidTimeBR, isValidPhoneBR, minutesToTime } from "../../shared/format.ts";
 import { nextReservaIdentifier } from "./identifiers.ts";
-import { getSettings, horarioDoDia } from "./settings.ts";
+import { getSettings, horarioDoDia, nomeDaLoja, pixDaLoja } from "./settings.ts";
 import { hasConflict } from "./bookings.ts";
 import { buildPixPayload } from "../core/pix.ts";
 
@@ -58,11 +62,13 @@ export async function findOrCreateMorador(
   telefone: string,
   bloco: string,
   apartamento: string,
+  atualizar = true,
 ): Promise<number> {
   const existing = await get<{ id: number }>(
     "SELECT id FROM moradores WHERE tenant_id = ? AND phone = ?",
     [tenant, telefone],
   );
+  if (existing && !atualizar) return existing.id;
   if (existing) {
     await run(
       "UPDATE moradores SET name = ?, bloco = ?, apartamento = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?",
@@ -126,26 +132,24 @@ export async function createReserva(
     return { ok: false, error: "Este horário já está reservado nesta área." };
   }
 
-  const moradorId = await findOrCreateMorador(tenant, nome, telefone, bloco, apartamento);
+  const moradorId = await findOrCreateMorador(tenant, nome, telefone, bloco, apartamento, input.origem === "painel");
   const identifier = await nextReservaIdentifier();
   const taxa = area.taxa;
   let taxaStatus = taxa > 0 ? "pendente" : "isento";
   let pixPayload = "";
   let taxaPix = "";
 
-  const chave = typeof env.FACIN_PIX_CHAVE === "string" ? env.FACIN_PIX_CHAVE : "";
-  const pixNome = typeof env.FACIN_PIX_NOME === "string" ? env.FACIN_PIX_NOME : "";
-  const pixCidade = typeof env.FACIN_PIX_CIDADE === "string" ? env.FACIN_PIX_CIDADE : "";
-  if (taxa > 0 && chave && pixNome && pixCidade) {
+  const pix = taxa > 0 ? pixDaLoja(settings, tenant, env, await nomeDaLoja(tenant, settings, env)) : null;
+  if (pix) {
     pixPayload = buildPixPayload({
-      chave,
-      nome: pixNome,
-      cidade: pixCidade,
+      chave: pix.chave,
+      nome: pix.nome,
+      cidade: pix.cidade,
       valor: taxa,
       txid: identifier,
     });
     taxaPix = pixPayload;
-  } else if (taxa > 0 && !chave) {
+  } else if (taxa > 0) {
     taxaStatus = "pendente";
   }
 

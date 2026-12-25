@@ -1,11 +1,21 @@
 /**
  * Rotas públicas — avisos, áreas, reservas e chamados, sem login.
  * O tenant vem de `?tenant=` (vitrine /p/<slug>) ou do host.
+ *
+ * Nada aqui devolve dado de morador (nome, telefone, unidade, observações)
+ * nem a lista de moradores: a resposta da reserva traz só área, data, hora,
+ * status e taxa. O telefone de quem já é morador não altera o cadastro dele.
  */
 import { Hono } from "hono";
 import { get, query } from "../db.ts";
+
+/** Só condomínio cadastrado recebe reserva ou chamado pela página pública. */
+async function condominioExiste(tenant: string): Promise<boolean> {
+  const row = await get<{ tenant_id: string }>("SELECT tenant_id FROM tenants WHERE tenant_id = ?", [tenant]).catch(() => null);
+  return row !== null;
+}
 import { tenantId } from "../lib/tenancy.ts";
-import { getSettings, horarioDoDia } from "../lib/settings.ts";
+import { getSettings, horarioDoDia, nomeDaLoja, pixDaLoja } from "../lib/settings.ts";
 import { createReserva } from "../lib/create-booking.ts";
 import { getReservaByIdentifier, hasConflict } from "../lib/bookings.ts";
 import { createChamado, CATEGORIAS, CATEGORIA_LABELS } from "../lib/chamados.ts";
@@ -20,15 +30,16 @@ publicRoutes.get("/api/public/loja", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
   const settings = await getSettings(tenant);
-  const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio Piloto";
+  const env = c.env as Record<string, unknown> | undefined;
+  const shopName = await nomeDaLoja(tenant, settings, env);
   return c.json({
     tenant,
-    nome: settings.nome || shopName,
+    nome: shopName,
     whatsapp: settings.whatsapp,
     endereco: settings.endereco,
     horarios: settings.horarios,
     pix: {
-      configurado: Boolean(c.env?.FACIN_PIX_CHAVE && c.env?.FACIN_PIX_NOME && c.env?.FACIN_PIX_CIDADE),
+      configurado: pixDaLoja(settings, tenant, env, shopName) !== null,
     },
     marca: await mostrarMarca(tenant),
   });
@@ -109,6 +120,7 @@ publicRoutes.get("/api/public/disponibilidade", async (c) => {
 publicRoutes.post("/api/public/reservas", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json({ error: "Condomínio não encontrado." }, 404);
   const body = await c.req.json().catch(() => null) as {
     nome?: string; telefone?: string; bloco?: string; apartamento?: string;
     area_id?: number; data?: string; hora?: string; observacoes?: string;
@@ -131,7 +143,7 @@ publicRoutes.post("/api/public/reservas", async (c) => {
   );
   if (!result.ok) return c.json({ error: result.error }, result.error?.includes("já está reservado") ? 409 : 400);
   const settings = await getSettings(tenant);
-  const shopName = (c.env?.FACIN_SHOP_NAME as string) || settings.nome || "Condomínio Piloto";
+  const shopName = await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined);
   const apt = await carregarReservaFila(tenant, result.reservaId!);
   if (apt) await gerarFilaReserva(tenant, shopName, apt, settings.lembrete_janelas);
   const reserva = await getReservaByIdentifier(tenant, result.identifier!);
@@ -141,13 +153,26 @@ publicRoutes.post("/api/public/reservas", async (c) => {
     taxa: result.taxa,
     taxa_status: result.taxaStatus,
     pix_payload: result.pixPayload ?? "",
-    reserva,
+    // Só o que o morador precisa ver da própria reserva: nada de nome,
+    // telefone, unidade ou observações.
+    reserva: reserva ? {
+      id: reserva.id,
+      identifier: reserva.identifier,
+      area_name: reserva.area_name,
+      scheduled_date: reserva.scheduled_date,
+      start_time: reserva.start_time,
+      end_time: reserva.end_time,
+      status: reserva.status,
+      taxa: reserva.taxa,
+      taxa_status: reserva.taxa_status,
+    } : null,
   }, 201);
 });
 
 publicRoutes.post("/api/public/chamados", async (c) => {
   await ensureSeeded();
   const tenant = tenantId(c);
+  if (!(await condominioExiste(tenant))) return c.json({ error: "Condomínio não encontrado." }, 404);
   const body = await c.req.json().catch(() => null) as {
     nome?: string; telefone?: string; bloco?: string; apartamento?: string;
     categoria?: string; descricao?: string;
@@ -172,10 +197,10 @@ publicRoutes.get("/api/public/auth-config", async (c) => {
   const settings = await getSettings(tenant);
   return c.json({
     tenant,
-    google: true,
+    google: Boolean((c.env as Record<string, unknown> | undefined)?.GOOGLE_CLIENT_ID),
     emailSenha: true,
     pin: true,
-    shopName: settings.nome || (c.env?.FACIN_SHOP_NAME as string) || "Condomínio Piloto",
+    shopName: await nomeDaLoja(tenant, settings, c.env as Record<string, unknown> | undefined),
   });
 });
 

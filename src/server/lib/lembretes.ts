@@ -141,8 +141,8 @@ export async function listarFila(tenant: string): Promise<FilaItem[]> {
      FROM lembretes_fila f
      LEFT JOIN reservas r ON r.id = f.reserva_id AND r.tenant_id = f.tenant_id
      LEFT JOIN chamados c ON c.id = f.chamado_id AND c.tenant_id = f.tenant_id
-     LEFT JOIN moradores mr ON mr.id = r.morador_id
-     LEFT JOIN moradores mc ON mc.id = c.morador_id
+     LEFT JOIN moradores mr ON mr.id = r.morador_id AND mr.tenant_id = f.tenant_id
+     LEFT JOIN moradores mc ON mc.id = c.morador_id AND mc.tenant_id = f.tenant_id
      WHERE f.tenant_id = ? AND f.status IN ('pendente', 'enviado')
      ORDER BY f.enviar_apos ASC, f.id ASC`,
     [tenant],
@@ -191,8 +191,8 @@ export async function carregarReservaFila(tenant: string, reservaId: number) {
             COALESCE(m.nao_receber_whatsapp, 0) as nao_receber_whatsapp,
             COALESCE(a.name, '') as area_name
      FROM reservas r
-     LEFT JOIN moradores m ON m.id = r.morador_id
-     LEFT JOIN areas_comuns a ON a.id = r.area_id
+     LEFT JOIN moradores m ON m.id = r.morador_id AND m.tenant_id = r.tenant_id
+     LEFT JOIN areas_comuns a ON a.id = r.area_id AND a.tenant_id = r.tenant_id
      WHERE r.id = ? AND r.tenant_id = ?`,
     [reservaId, tenant],
   );

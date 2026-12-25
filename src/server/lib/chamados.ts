@@ -61,7 +61,7 @@ export interface ChamadoRow {
 const CHAMADO_SELECT = `
   SELECT c.*, m.name as morador_name, m.phone as morador_phone
   FROM chamados c
-  LEFT JOIN moradores m ON m.id = c.morador_id
+  LEFT JOIN moradores m ON m.id = c.morador_id AND m.tenant_id = c.tenant_id
 `;
 
 export async function getChamado(tenant: string, id: number): Promise<ChamadoRow | null> {
@@ -118,7 +118,7 @@ export async function createChamado(input: CreateChamadoInput): Promise<{
   const travaUnidade = await podeNovaUnidade(input.tenant, bloco, apartamento);
   if (!travaUnidade.ok) return { ok: false, error: travaUnidade.error, status: 403 };
 
-  const moradorId = await findOrCreateMorador(input.tenant, nome, telefone, bloco, apartamento);
+  const moradorId = await findOrCreateMorador(input.tenant, nome, telefone, bloco, apartamento, input.origem === "painel");
   const identifier = await nextChamadoIdentifier();
   const res = await run(
     `INSERT INTO chamados (

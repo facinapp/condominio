@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import { api, mensagemDeErro, type DiaHorario } from "../api";
+import { api, mensagemDeErro, setToken, type DiaHorario } from "../api";
 import { DIAS_CURTOS } from "../lib/horarios";
 import { useRecurso } from "../lib/use-recurso";
 import { Esqueleto } from "./ui/esqueleto";
@@ -13,6 +13,9 @@ interface Ajustes {
   antecedencia_minima_min: number;
   intervalo_min: number;
   horarios: Record<string, DiaHorario>;
+  pix_chave?: string;
+  pix_nome?: string;
+  pix_cidade?: string;
   tenant: string;
   dias_semana?: string[];
 }
@@ -25,6 +28,9 @@ export function SettingsView() {
   const [antecedencia, setAntecedencia] = useState(60);
   const [intervalo, setIntervalo] = useState(60);
   const [horarios, setHorarios] = useState<Record<string, DiaHorario>>({});
+  const [pixChave, setPixChave] = useState("");
+  const [pixNome, setPixNome] = useState("");
+  const [pixCidade, setPixCidade] = useState("");
   const [slug, setSlug] = useState("");
   const [tenant, setTenant] = useState("");
   const [pronto, setPronto] = useState(false);
@@ -40,6 +46,9 @@ export function SettingsView() {
       setAntecedencia(recurso.data.antecedencia_minima_min);
       setIntervalo(recurso.data.intervalo_min);
       setHorarios(recurso.data.horarios);
+      setPixChave(recurso.data.pix_chave ?? "");
+      setPixNome(recurso.data.pix_nome ?? "");
+      setPixCidade(recurso.data.pix_cidade ?? "");
       setTenant(recurso.data.tenant);
       setSlug(recurso.data.tenant === "default" ? "" : recurso.data.tenant);
     }
@@ -65,6 +74,9 @@ export function SettingsView() {
         antecedencia_minima_min: antecedencia,
         intervalo_min: intervalo,
         horarios,
+        pix_chave: pixChave.trim(),
+        pix_nome: pixNome.trim(),
+        pix_cidade: pixCidade.trim(),
       });
       setOk("Ajustes salvos.");
       recurso.recarregar();
@@ -79,7 +91,9 @@ export function SettingsView() {
     setErro("");
     setOk("");
     try {
-      const resposta = await api<{ tenant: string }>("POST", "/api/auth/slug", { slug });
+      const resposta = await api<{ tenant: string; token?: string }>("POST", "/api/auth/slug", { slug });
+      // O token antigo carrega o endereço antigo: guarda o novo.
+      if (resposta.token) setToken(resposta.token, resposta.tenant);
       setTenant(resposta.tenant);
       setOk(`Página do condomínio: /p/${resposta.tenant}`);
     } catch (e) {
@@ -111,6 +125,19 @@ export function SettingsView() {
               </Campo>
               <Campo id="intervalo" rotulo="Intervalo (min)">
                 <input id="intervalo" class="field" inputMode="numeric" value={intervalo} onInput={(e) => { setPronto(true); setIntervalo(Number((e.target as HTMLInputElement).value)); }} />
+              </Campo>
+            </div>
+            <h2 class="secao">Pix do condomínio</h2>
+            <p class="meta" style={{ marginTop: 0 }}>A taxa de reserva cai nesta chave. Sem chave, a página não mostra Pix.</p>
+            <Campo id="pix-chave" rotulo="Chave Pix">
+              <input id="pix-chave" class="field" placeholder="CPF/CNPJ, +55 celular, e-mail ou chave aleatória" value={pixChave} onInput={(e) => { setPronto(true); setPixChave((e.target as HTMLInputElement).value); }} />
+            </Campo>
+            <div class="duas">
+              <Campo id="pix-nome" rotulo="Nome no Pix">
+                <input id="pix-nome" class="field" maxLength={25} value={pixNome} onInput={(e) => { setPronto(true); setPixNome((e.target as HTMLInputElement).value); }} />
+              </Campo>
+              <Campo id="pix-cidade" rotulo="Cidade">
+                <input id="pix-cidade" class="field" maxLength={15} value={pixCidade} onInput={(e) => { setPronto(true); setPixCidade((e.target as HTMLInputElement).value); }} />
               </Campo>
             </div>
             <h2 class="secao">Horário da administração</h2>
@@ -147,6 +174,7 @@ export function SettingsView() {
           <h2 class="secao">Endereço da página</h2>
           <div class="card">
             <p class="meta">Atual: /p/{tenant || "…"}</p>
+            <p class="meta">Dá para trocar uma vez só, antes do plano pago. Depois, fale com o suporte.</p>
             <Campo id="endereco-pagina" rotulo="Endereço curto">
               <input id="endereco-pagina" class="field" value={slug} placeholder="residencial-palmeiras" onInput={(e) => setSlug((e.target as HTMLInputElement).value.toLowerCase())} />
             </Campo>
